@@ -140,6 +140,11 @@ where
     ) -> Result<Self, StatusError> {
         let proto = proto.as_view();
         if proto.has_partial_dec_ciphertext_sum() {
+            if proto.partial_dec_ciphertext_sum().poly().is_empty() {
+                return Err(status::invalid_argument(
+                    "`partial_dec_ciphertext_sum` must not be empty",
+                ));
+            }
             let state = VerifierState(Some(NonemptyVerifierState {
                 partial_dec_ciphertext_sum: Vahe::PartialDecCiphertext::from_proto(
                     proto.partial_dec_ciphertext_sum(),
@@ -181,17 +186,18 @@ where
             state.validate()?;
             let smaller_than_left = &contribution.nonce < &state.nonce_bounds.0;
             let larger_than_right = &contribution.nonce > &state.nonce_bounds.1;
-            if smaller_than_left {
-                state.nonce_bounds.0 = contribution.nonce;
-            } else if larger_than_right {
-                state.nonce_bounds.1 = contribution.nonce;
-            } else {
-                return Err(status::failed_precondition("`contribution.nonce` lies within the interval of nonces already processed. To avoid this, sort contributions by nonce."))?;
+            if !smaller_than_left && !larger_than_right {
+                return Err(status::failed_precondition("`contribution.nonce` lies within the interval of nonces already processed. To avoid this, sort contributions by nonce."));
             }
             self.vahe.add_pd_ciphertexts_in_place(
                 &contribution.partial_dec_ciphertext,
                 &mut state.partial_dec_ciphertext_sum,
             )?;
+            if smaller_than_left {
+                state.nonce_bounds.0 = contribution.nonce;
+            } else {
+                state.nonce_bounds.1 = contribution.nonce;
+            }
         } else {
             state.0 = Some(NonemptyVerifierState {
                 partial_dec_ciphertext_sum: contribution.partial_dec_ciphertext,
@@ -274,6 +280,7 @@ mod tests {
         contains_substring, eq, err, gtest, verify_eq, verify_that, verify_true,
     };
     use kahe_traits::KaheBase;
+    use prng_traits::SecurePrng;
     use proto_serialization_traits::{FromProto, ToProto};
     use shell_kahe::ShellKahe;
     use shell_parameters::{create_shell_ahe_config, create_shell_kahe_config};
@@ -479,5 +486,84 @@ mod tests {
         verify_eq!(verifier_state_roundtrip.0.as_ref().unwrap().nonce_bounds, nonce_bounds_before)?;
 
         Ok(())
+    }
+
+    #[gtest]
+    fn verify_and_include_rejects_empty_ciphertext_without_poisoning_state(
+    ) -> googletest::Result<()> {
+        let setup = setup()?;
+        let mut verifier_state = VerifierState::default();
+
+        let mut empty_contribution = setup.decryption_request_contribution.clone();
+        empty_contribution.partial_dec_ciphertext.0.clear();
+        empty_contribution.proof.0.clear();
+        empty_contribution.nonce = vec![0u8; 16];
+
+        verify_that!(
+            setup.verifier.verify_and_include(empty_contribution, &mut verifier_state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_true!(verifier_state.0.is_none())?;
+
+        // A subsequent valid contribution must still succeed.
+        setup
+            .verifier
+            .verify_and_include(setup.decryption_request_contribution, &mut verifier_state)?;
+        verify_true!(verifier_state.0.is_some())
+    }
+
+    #[gtest]
+    fn verify_and_include_preserves_nonce_bounds_on_length_mismatch() -> googletest::Result<()> {
+        let setup = setup()?;
+        let mut verifier_state = VerifierState::default();
+
+        let mut long_nonce = setup.decryption_request_contribution.nonce.clone();
+        long_nonce.push(1);
+        setup
+            .verifier
+            .verify_and_include(setup.decryption_request_contribution, &mut verifier_state)?;
+        let original_bounds = verifier_state.0.as_ref().unwrap().nonce_bounds.clone();
+
+        // Construct a valid multi-polynomial contribution under the same VAHE context whose
+        // ciphertext length exceeds `partial_dec_ciphertext_sum`.
+        let mut decryptor_state = DecryptorState::default();
+        let decryptor =
+            SingleDecryptor::new_with_randomly_generated_seed(Rc::clone(&setup.verifier.vahe))?;
+        let public_key = decryptor.create_public_key(&mut decryptor_state)?;
+        let seed = single_thread_hkdf::SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = single_thread_hkdf::SingleThreadHkdfPrng::create(&seed)?;
+        let long_plaintext = vec![1i64; 1usize << 13];
+        let (long_ct, long_proof) = vahe_traits::VerifiableEncrypt::verifiable_encrypt(
+            setup.verifier.vahe.as_ref(),
+            &long_plaintext,
+            &public_key,
+            &long_nonce,
+            &mut prng,
+        )?;
+        let mismatched = DecryptionRequestContribution {
+            partial_dec_ciphertext: long_ct.component_a,
+            proof: long_proof,
+            nonce: long_nonce,
+        };
+
+        verify_that!(
+            setup.verifier.verify_and_include(mismatched, &mut verifier_state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_eq!(verifier_state.0.as_ref().unwrap().nonce_bounds, original_bounds)
+    }
+
+    #[gtest]
+    fn verifier_state_deserialization_fails_if_ciphertext_sum_empty() -> googletest::Result<()> {
+        let setup = setup()?;
+        let proto = proto!(VerifierStateProto {
+            partial_dec_ciphertext_sum: ShellAhePartialDecCiphertext::new(),
+            nonce_lower_bound: b"nonce_1".as_slice(),
+            nonce_upper_bound: b"nonce_1".as_slice(),
+        });
+        verify_that!(
+            VerifierState::from_proto(proto, &setup.verifier),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )
     }
 }
