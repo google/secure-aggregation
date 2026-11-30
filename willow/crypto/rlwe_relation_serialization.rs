@@ -162,6 +162,7 @@ mod tests {
             flip_a: false,
             c: &c,
             q: q,
+            min_q_factor: q,
             bound_e: 16,
             bound_r: 1,
         };

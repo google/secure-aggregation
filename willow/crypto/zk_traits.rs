@@ -111,6 +111,8 @@ pub struct QuadraticInnerProductProofWitness<T> {
 // 3) r < bound_r*2500*sqrt(n).
 // Note a and c must have degree n and e and r must less than or euqal to bound_e and bound_r
 // respectively. If flip_a is true, then a is replaced with -a.
+// `min_q_factor` must be the smallest prime factor of `q` (or `q` itself when `q` is prime), so
+// that the Schwartz-Zippel soundness bound accounts for composite RNS moduli.
 pub struct RlweRelationProofStatement<'a> {
     pub n: usize,
     pub context: RnsContextRef<'a>,
@@ -118,6 +120,7 @@ pub struct RlweRelationProofStatement<'a> {
     pub flip_a: bool,
     pub c: &'a RnsPolynomial,
     pub q: u128,
+    pub min_q_factor: u128,
     pub bound_e: u128,
     pub bound_r: u128,
 }
