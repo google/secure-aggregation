@@ -99,6 +99,7 @@ impl_proof_list_serialization!(ShellPartialDecProof);
 pub struct ShellVahe {
     ahe: ShellAhe,
     q: u128,
+    min_q_factor: u128,
     public_seed: Seed,
     rlwe_zk: RlweRelationProverVerifier,
 }
@@ -158,16 +159,24 @@ impl AheBase for ShellVahe {
             b"ShellVahe.public_seed",
             2 * seed_len, // Separate seeds for transcripts and proofs.
         )?;
-        let mut q = 1;
-        for modulus in &config.qs {
-            q *= *modulus as u128;
+        let Some(&first_modulus) = config.qs.first() else {
+            return Err(status::invalid_argument("config.qs must be non-empty."));
+        };
+        let mut q = 1u128;
+        let mut min_q_factor = first_modulus as u128;
+        for &modulus in &config.qs {
+            let modulus = modulus as u128;
+            q = q
+                .checked_mul(modulus)
+                .ok_or_else(|| status::invalid_argument("Product of config.qs overflows u128."))?;
+            min_q_factor = min_q_factor.min(modulus);
         }
         let ahe = ShellAhe::new(config, context_string)?;
         let rlwe_zk = RlweRelationProverVerifier::new(
             &public_seed.as_bytes()[..seed_len as usize],
             ahe.num_coeffs(),
         );
-        Ok(ShellVahe { ahe: ahe, q: q, public_seed: public_seed, rlwe_zk: rlwe_zk })
+        Ok(ShellVahe { ahe, q, min_q_factor, public_seed, rlwe_zk })
     }
 
     fn aggregate_public_key_shares<'a>(
@@ -252,6 +261,7 @@ impl VerifiableKeyGen for ShellVahe {
             flip_a: true,
             c: &pk_share_b.0,
             q: self.q,
+            min_q_factor: self.min_q_factor,
             bound_r: 1,
             bound_e: 16,
         };
@@ -273,6 +283,7 @@ impl KeyGenVerify for ShellVahe {
             flip_a: true,
             c: &key_share.0,
             q: self.q,
+            min_q_factor: self.min_q_factor,
             bound_r: 1,
             bound_e: 16,
         };
@@ -312,6 +323,7 @@ impl VerifiableEncrypt for ShellVahe {
                 flip_a: false,
                 c: &ciphertext.component_a.0[i],
                 q: self.q,
+                min_q_factor: self.min_q_factor,
                 bound_r: 1,
                 bound_e: 16,
             };
@@ -350,6 +362,7 @@ impl EncryptVerify for ShellVahe {
                 flip_a: false,
                 c: &ciphertext_component_a.0[i],
                 q: self.q,
+                min_q_factor: self.min_q_factor,
                 bound_r: 1,
                 bound_e: 16,
             };
@@ -386,6 +399,7 @@ impl VerifiablePartialDec for ShellVahe {
                 flip_a: false,
                 c: &pd.0[i],
                 q: self.q,
+                min_q_factor: self.min_q_factor,
                 bound_r: 1,
                 bound_e: self.ahe.flood_bound()?,
             };
@@ -420,6 +434,7 @@ impl PartialDecVerify for ShellVahe {
                 flip_a: false,
                 c: &pd.0[i],
                 q: self.q,
+                min_q_factor: self.min_q_factor,
                 bound_r: 1,
                 bound_e: self.ahe.flood_bound()?,
             };
