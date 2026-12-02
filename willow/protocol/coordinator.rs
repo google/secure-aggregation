@@ -71,7 +71,10 @@ impl<Vahe: VaheBase + PartialDec> Coordinator<Vahe> {
 
         coordinator_state.status = CoordinatorStatus::KeySharesReceived;
 
-        Ok(VerifyKeyContributionsRequest { key_contributions: all_key_contributions })
+        Ok(VerifyKeyContributionsRequest {
+            key_contributions: all_key_contributions,
+            aggregation_config: None,
+        })
     }
 
     /// Combines the verifier's ciphertext half with the accumulated AHE components.

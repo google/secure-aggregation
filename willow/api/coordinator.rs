@@ -219,8 +219,9 @@ impl WillowShellCoordinator {
         let non_reputable = self.parse_views(non_reputable_views)?;
         let reputable = self.parse_views(reputable_views)?;
 
-        let verify_request =
+        let mut verify_request =
             self.coord.handle_setup_submissions(non_reputable, reputable, &mut self.coord_state)?;
+        verify_request.aggregation_config = Some(self.aggregation_config.clone());
         let proto = verify_request.to_proto(&*self)?;
         proto.serialize().map_err(|e| {
             status::internal(&format!("Failed to serialize VerifyKeyContributionsRequest: {}", e))
@@ -251,7 +252,8 @@ impl WillowShellCoordinator {
         let ct =
             <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(ct_proto, self.coord.vahe())?;
 
-        let request = self.coord.prepare_decryption_request(&ct, &mut self.coord_state)?;
+        let mut request = self.coord.prepare_decryption_request(&ct, &mut self.coord_state)?;
+        request.aggregation_config = Some(self.aggregation_config.clone());
         let proto = request.to_proto(&*self)?;
         proto.serialize().map_err(|e| {
             status::internal(&format!("Failed to serialize PartialDecryptionRequest: {}", e))

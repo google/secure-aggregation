@@ -191,14 +191,6 @@ where
         _kahe: Option<&Kahe>,
         decryptor_state: &mut DecryptorState<Vahe>,
     ) -> Result<PartialDecryptionResponse<Kahe, Vahe>, StatusError> {
-        if let Some(config) = &partial_decryption_request.aggregation_config {
-            if decryptor_state.kahe.is_none() {
-                use shell_parameters::create_shell_configs;
-                let (kahe_config, _) = create_shell_configs(config)?;
-                decryptor_state.kahe = Some(Rc::new(ShellKahe::new(kahe_config, &config.key_id)?));
-                decryptor_state.aggregation_config = Some(config.clone());
-            }
-        }
         let sk_share = decryptor_state.sk_share.as_ref().ok_or_else(|| {
             status::failed_precondition("decryptor_state does not contain a secret key share")
         })?;
@@ -327,6 +319,7 @@ mod tests {
 
         let request = VerifyKeyContributionsRequest {
             key_contributions: vec![contribution1.key_contribution, contribution2.key_contribution],
+            aggregation_config: None,
         };
         let result = decryptor1.verify_and_aggregate_key_contributions(request);
         verify_true!(result.is_ok())?;
@@ -347,6 +340,7 @@ mod tests {
 
         let request = VerifyKeyContributionsRequest {
             key_contributions: vec![contribution.key_contribution],
+            aggregation_config: None,
         };
         let result = decryptor.verify_and_aggregate_key_contributions(request);
         verify_true!(result.is_err())?;
@@ -361,9 +355,32 @@ mod tests {
         let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
         let decryptor = Decryptor::new_with_randomly_generated_seed(vahe)?;
 
-        let request = VerifyKeyContributionsRequest { key_contributions: vec![] };
+        let request =
+            VerifyKeyContributionsRequest { key_contributions: vec![], aggregation_config: None };
         let result = decryptor.verify_and_aggregate_key_contributions(request);
         verify_true!(result.is_err())?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn verify_key_contributions_request_roundtrips_aggregation_config() -> googletest::Result<()> {
+        use messages::VerifyKeyContributionsRequest;
+        use testing_utils::generate_aggregation_config;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let decryptor = Decryptor::new_with_randomly_generated_seed(vahe)?;
+        let mut state = DecryptorState::default();
+        let contribution = decryptor.create_setup_contribution(&mut state)?;
+        let config = generate_aggregation_config("default".to_string(), 16, 10, 1, 1);
+
+        let request = VerifyKeyContributionsRequest {
+            key_contributions: vec![contribution.key_contribution],
+            aggregation_config: Some(config.clone()),
+        };
+        let proto = request.to_proto(&decryptor)?;
+        let roundtripped = VerifyKeyContributionsRequest::from_proto(proto, &decryptor)?;
+        verify_true!(roundtripped.aggregation_config == Some(config))?;
 
         Ok(())
     }
@@ -396,11 +413,17 @@ mod tests {
             vahe.verifiable_encrypt(&plaintext, &public_key, nonce, &mut prng)?;
         let partial_dec_ciphertext = vahe.get_partial_dec_ciphertext(&ciphertext)?;
 
-        let pd_request =
-            messages::PartialDecryptionRequest { partial_dec_ciphertext, aggregation_config: None };
+        let config =
+            testing_utils::generate_aggregation_config("default".to_string(), 16, 10, 1, 1);
+        let pd_request = messages::PartialDecryptionRequest {
+            partial_dec_ciphertext,
+            aggregation_config: Some(config),
+        };
 
         let pd_response: PartialDecryptionResponse<ShellKahe, ShellVahe> =
             decryptor.handle_partial_decryption_request(pd_request, None, &mut state)?;
+        // Carrying aggregation_config does not trigger unused KAHE setup while DP is disabled.
+        verify_true!(state.kahe.is_none())?;
 
         // Verify we can recover from the partial decryption.
         let recover_ciphertext = vahe.get_recover_ciphertext(&ciphertext)?;

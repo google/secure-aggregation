@@ -114,7 +114,8 @@ impl<Kahe: KaheBase, Vahe: VaheBase> Clone for ClientMessage<Kahe, Vahe> {
 // Partial decryption request is an aggregated AHE partial decryption ciphertext (ct_1).
 pub struct PartialDecryptionRequest<Vahe: VaheBase> {
     pub partial_dec_ciphertext: Vahe::PartialDecCiphertext,
-    // Only set if the decryptor is adding DP noise.
+    // Session aggregation config (including key_id context); also supplies
+    // KAHE parameters when DP noise is enabled.
     pub aggregation_config: Option<AggregationConfig>,
 }
 
@@ -186,9 +187,9 @@ impl<Vahe: VaheBase> Debug for PartialDecryptionRequest<Vahe> {
 
 pub struct PartialDecryptionResponse<Kahe: KaheBase, Vahe: VaheBase> {
     pub partial_decryption: Vahe::PartialDecryption,
-    // This contribution just contains encrypted DP noise. The server will be forced to include
-    // this contribution in the result because the randomness of the AHE encryption was included in
-    // the partial decryption request.
+    // This contribution just contains encrypted DP noise. The server will be forced to include this
+    // contribution in the result because the randomness of the AHE encryption was included in the
+    // partial decryption request.
     pub dp_ciphertext_contribution: Option<CiphertextContribution<Kahe, Vahe>>,
 }
 
@@ -426,6 +427,7 @@ pub struct RecoveryResponse {
 /// and construct the aggregated public key.
 pub struct VerifyKeyContributionsRequest<Vahe: VaheBase> {
     pub key_contributions: Vec<KeyContribution<Vahe>>,
+    pub aggregation_config: Option<AggregationConfig>,
 }
 
 /// Finalized partial decryption. Without DP, this is just the partial decryption sum.
@@ -689,6 +691,9 @@ where
         for kc in &self.key_contributions {
             proto.key_contributions_mut().push(kc.to_proto(context)?);
         }
+        if let Some(config) = &self.aggregation_config {
+            proto.set_aggregation_config(config.to_proto(())?);
+        }
         Ok(proto)
     }
 }
@@ -712,7 +717,15 @@ where
             .iter()
             .map(|kc| KeyContribution::from_proto(kc, context))
             .collect();
-        Ok(VerifyKeyContributionsRequest { key_contributions: key_contributions? })
+        let aggregation_config = if proto.has_aggregation_config() {
+            Some(AggregationConfig::from_proto(proto.aggregation_config(), ())?)
+        } else {
+            None
+        };
+        Ok(VerifyKeyContributionsRequest {
+            key_contributions: key_contributions?,
+            aggregation_config,
+        })
     }
 }
 
