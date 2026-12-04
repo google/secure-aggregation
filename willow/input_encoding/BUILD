@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_python//python:defs.bzl", pytype_strict_contrib_test = "py_test")
 load("@pybind11_bazel//:build_defs.bzl", pytype_pybind_extension = "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(
     default_applicable_licenses = [
@@ -32,13 +32,13 @@ cc_library(
         "time_utils.h",
     ],
     deps = [
-        "@protobuf//:duration_cc_proto",
-        "@protobuf//:timestamp_cc_proto",
+        "//willow/proto/willow:input_spec_cc_proto",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
-        "//willow/proto/willow:input_spec_cc_proto",
+        "@protobuf//:duration_cc_proto",
+        "@protobuf//:timestamp_cc_proto",
     ],
 )
 
@@ -53,6 +53,8 @@ cc_library(
     ],
     deps = [
         ":time_utils",
+        "//ffi_utils:status_macros",
+        "//willow/proto/willow:input_spec_cc_proto",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log:check",
@@ -61,8 +63,6 @@ cc_library(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
-        "//ffi_utils:status_macros",
-        "//willow/proto/willow:input_spec_cc_proto",
     ],
 )
 
@@ -71,14 +71,14 @@ cc_test(
     srcs = ["codec_test.cc"],
     deps = [
         ":codec",
-        "@protobuf//:duration_cc_proto",
-        "@googletest//:gtest_main",
-        "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/time",
         "//ffi_utils:status_matchers",
         "//willow/proto/willow:input_spec_cc_proto",
         "//willow/testing_utils:testing_utils_cc",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_main",
+        "@protobuf//:duration_cc_proto",
     ],
 )
 
@@ -87,13 +87,13 @@ cc_test(
     srcs = ["time_utils_test.cc"],
     deps = [
         ":time_utils",
-        "@protobuf//:duration_cc_proto",
-        "@protobuf//:timestamp_cc_proto",
-        "@googletest//:gtest_main",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/time",
         "//ffi_utils:status_matchers",
         "//willow/proto/willow:input_spec_cc_proto",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_main",
+        "@protobuf//:duration_cc_proto",
+        "@protobuf//:timestamp_cc_proto",
     ],
 )
 
@@ -102,21 +102,21 @@ pytype_pybind_extension(
     srcs = ["codec_bindings.cc"],
     deps = [
         ":codec",
+        "//willow/proto/willow:input_spec_cc_proto",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/time",
         "@pybind11_abseil//pybind11_abseil:status_casters",
-        "//willow/proto/willow:input_spec_cc_proto",
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "codec_bindings_test",
     srcs = ["codec_bindings_test.py"],
     deps = [
         ":codec_bindings",
-        "@pybind11_abseil//pybind11_abseil:status",
         "//willow/proto/willow:input_spec_py_pb2",
+        "@pybind11_abseil//pybind11_abseil:status",
     ],
 )
