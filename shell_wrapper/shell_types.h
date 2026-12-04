@@ -118,6 +118,11 @@ FfiStatus WriteRnsPolynomialToBuffer128(
     const secure_aggregation::RnsContext* rns_context,
     const RnsPolynomialWrapper* poly, uint64_t buffer_len, uint64_t* buffer);
 
+// Writes the main prime moduli {q_i} of `rns_context` into `out_qs`.
+// Returns an error if `rns_context` is null.
+FfiStatus GetMainPrimeModuli(const secure_aggregation::RnsContext* rns_context,
+                             rust::Vec<uint64_t>& out_qs);
+
 }  // namespace secure_aggregation
 
 #endif  // SECURE_AGGREGATION_SHELL_WRAPPER_KAHE_PARAMETERS_H_

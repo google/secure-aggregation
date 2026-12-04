@@ -23,7 +23,10 @@ use googletest::{
     Result,
 };
 use rand::RngExt;
-use shell_types::{add_in_place, create_empty_rns_polynomial, write_rns_polynomial_to_buffer_128};
+use shell_types::{
+    add_in_place, create_empty_rns_polynomial, get_main_prime_moduli,
+    write_rns_polynomial_to_buffer_128,
+};
 
 const LOG_N: u64 = 11;
 const T: u64 = 10001;
@@ -373,5 +376,25 @@ fn generate_partial_decrypt_writes_to_error_flood_and_wraparound() -> Result<()>
         }
     }
     expect_that!(wraparound_is_empty, eq(false));
+    Ok(())
+}
+
+#[gtest]
+fn get_main_prime_moduli_returns_config_qs() -> Result<()> {
+    let public_seed = single_thread_hkdf::generate_seed()?;
+    for expected_qs in [&QS[..], &QS_LARGE[..]] {
+        let params = create_public_parameters(
+            LOG_N,
+            T,
+            expected_qs,
+            PUBLIC_KEY_VARIANCE,
+            S_BASE,
+            S_FLOOD,
+            &public_seed,
+        )?;
+        let rns_context = get_rns_context_ref(&params);
+        let actual_qs = get_main_prime_moduli(&rns_context)?;
+        expect_that!(actual_qs.as_slice(), eq(expected_qs));
+    }
     Ok(())
 }

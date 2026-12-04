@@ -267,6 +267,21 @@ FfiStatus WriteRnsPolynomialToBuffer128(
   return MakeFfiStatus();
 }
 
+FfiStatus GetMainPrimeModuli(const secure_aggregation::RnsContext* rns_context,
+                             rust::Vec<uint64_t>& out_qs) {
+  if (rns_context == nullptr) {
+    return MakeFfiStatus(absl::InvalidArgumentError(
+        secure_aggregation::kNullPointerErrorMessage));
+  }
+  out_qs.clear();
+  auto moduli = rns_context->MainPrimeModuli();
+  out_qs.reserve(moduli.size());
+  for (const auto* modulus : moduli) {
+    out_qs.push_back(modulus->Modulus());
+  }
+  return MakeFfiStatus();
+}
+
 RnsPolynomialWrapper CloneRnsPolynomialWrapper(const RnsPolynomialWrapper* in) {
   return RnsPolynomialWrapper{
       .ptr = std::make_unique<secure_aggregation::RnsPolynomial>(

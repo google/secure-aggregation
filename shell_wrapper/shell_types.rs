@@ -83,6 +83,11 @@ pub mod ffi {
             buffer: *mut u64,
         ) -> FfiStatus;
 
+        pub unsafe fn GetMainPrimeModuli(
+            rns_context: *const RnsContext,
+            out_qs: &mut Vec<u64>,
+        ) -> FfiStatus;
+
         pub unsafe fn CloneRnsPolynomialWrapper(
             poly: *const RnsPolynomialWrapper,
         ) -> RnsPolynomialWrapper;
@@ -274,4 +279,12 @@ pub fn write_rns_polynomial_to_buffer_128(
         ffi::WriteRnsPolynomialToBuffer128(rns_context.rns_context, in_polynomial, out_len, out_ptr)
     })?;
     Ok(())
+}
+
+/// Returns the main prime moduli `{q_i}` of `rns_context`.
+pub fn get_main_prime_moduli(rns_context: &RnsContextRef) -> Result<Vec<u64>, status::StatusError> {
+    let mut out_qs = Vec::new();
+    // SAFETY: `rns_context.rns_context` is valid for the lifetime of `RnsContextRef`.
+    rust_status_from_cpp(unsafe { ffi::GetMainPrimeModuli(rns_context.rns_context, &mut out_qs) })?;
+    Ok(out_qs)
 }

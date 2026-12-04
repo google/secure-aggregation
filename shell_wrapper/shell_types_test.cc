@@ -14,6 +14,7 @@
 
 #include "shell_wrapper/shell_types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -397,6 +398,33 @@ TEST(AheTest, WriteRnsPolynomialToBuffer128FailsWhenBufferLenIsWrong) {
       UnwrapFfiStatus(WriteRnsPolynomialToBuffer128(
           rns_context, &poly, buffer.size() - 1, buffer.data())),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("buffer_len")));
+}
+
+TEST(ShellTypesTest, GetMainPrimeModuliReturnsContextModuli) {
+  constexpr int num_public_polynomials = 1;
+  std::unique_ptr<std::string> public_seed;
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(GenerateSingleThreadHkdfSeed(public_seed)));
+  KahePublicParametersWrapper params_wrapper;
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(CreateKahePublicParametersWrapper(
+      kLogN, kLogT, ToRustSlice(kQs), num_public_polynomials,
+      ToRustSlice(*public_seed), &params_wrapper)));
+
+  const secure_aggregation::RnsContext* rns_context =
+      GetRnsContextFromKaheParams(params_wrapper);
+  rust::Vec<uint64_t> out_qs = {12345};  // Verify existing entries are cleared.
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(GetMainPrimeModuli(rns_context, out_qs)));
+
+  ASSERT_EQ(out_qs.size(), std::size(kQs));
+  for (size_t i = 0; i < std::size(kQs); ++i) {
+    EXPECT_EQ(out_qs[i], kQs[i]);
+  }
+}
+
+TEST(ShellTypesTest, GetMainPrimeModuliFailsOnNullContext) {
+  rust::Vec<uint64_t> out_qs;
+  EXPECT_THAT(UnwrapFfiStatus(GetMainPrimeModuli(nullptr, out_qs)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr(kNullPointerErrorMessage)));
 }
 
 }  // namespace

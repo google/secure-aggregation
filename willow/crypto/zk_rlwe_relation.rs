@@ -15,7 +15,9 @@
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use rand::RngExt;
-use shell_types::{write_rns_polynomial_to_buffer_128, RnsContextRef, RnsPolynomial};
+use shell_types::{
+    get_main_prime_moduli, write_rns_polynomial_to_buffer_128, RnsContextRef, RnsPolynomial,
+};
 use zk_linear_innerproduct::{LinearInnerProductProof, LinearInnerProductProverVerifier};
 use zk_traits::{
     LinearInnerProductProofStatement, LinearInnerProductProofWitness, RlweRelationProofStatement,
@@ -156,17 +158,40 @@ fn calculate_samples_required(n: usize, q: u128, lambda: u128) -> u128 {
     samples_required
 }
 
+// Computes `q = prod(qs)` from the RNS context's main moduli `qs`, assuming every entry in `qs`
+// is prime. Rejects empty `qs`, zero entries, duplicate moduli (which break CRT unpacking in
+// SHELL), or products overflowing `u128`.
+fn derive_q_from_qs(qs: &[u64]) -> Result<u128, status::StatusError> {
+    if qs.is_empty() {
+        return Err(status::failed_precondition("RNS context must have at least one modulus."));
+    }
+    let mut q = 1u128;
+    for (i, &qi) in qs.iter().enumerate() {
+        if qi == 0 {
+            return Err(status::failed_precondition("RNS moduli must be positive."));
+        }
+        if qs[..i].contains(&qi) {
+            return Err(status::failed_precondition("RNS moduli must be distinct."));
+        }
+        q = q
+            .checked_mul(qi as u128)
+            .ok_or_else(|| status::failed_precondition("Product of RNS moduli overflows u128."))?;
+    }
+    Ok(q)
+}
+
 fn check_statement_can_be_handled(
     statement: &RlweRelationProofStatement,
     n: usize,
-) -> Result<(), status::StatusError> {
+) -> Result<u128, status::StatusError> {
     // Check that the n of the statement matches that used at construction.
     if n != statement.n {
         return Err(status::failed_precondition(
             "n in statement does not match n specified at construction.",
         ));
     }
-    let q = statement.q;
+    let qs = get_main_prime_moduli(&statement.context)?;
+    let q = derive_q_from_qs(&qs)?;
     let bound_e = statement.bound_e;
     let bound_r = statement.bound_r;
 
@@ -186,7 +211,7 @@ fn check_statement_can_be_handled(
             "Too many samples required to prove the relation. n is too close to q, if we can't use a larger q or smaller n. We could change the constant MAX_RHOS to be larger.",
         ));
     }
-    Ok(())
+    Ok(q)
 }
 
 fn evaluate_public_polynomials(
@@ -567,8 +592,8 @@ fn generate_range_product_for_verification_and_verify_z_bound(
 // it suffices to prove that there exists small degree n polynomials r,e and v such that
 // -ar+e+vp = c mod q where p = X^n + 1.
 //
-// We will prove this by first committing to r,e and v and selecting a random challenge rho in Z_q
-// and checking that -a(rho) *r(rho) + e(rho) + v(rho)*p(rho) + q*wrho = c mod P
+// We will prove this by first committing to r,e and v and selecting a random challenge rho in Z_q and
+// checking that -a(rho) *r(rho) + e(rho) + v(rho)*p(rho) + q*wrho = c mod P
 // for some integer wrho, with P the modulus of the ristretto group.
 // And then proving that r,e,v and wrho are small so there is no wrap around mod P.
 #[derive(Clone)]
@@ -613,10 +638,9 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         witness: &RlweRelationProofWitness,
         transcript: &mut (impl Transcript + Clone),
     ) -> Result<Self::Proof, status::StatusError> {
-        check_statement_can_be_handled(statement, self.n)?;
+        let q = check_statement_can_be_handled(statement, self.n)?;
 
         let n = self.n;
-        let q = statement.q;
         let bound_e = statement.bound_e;
         let bound_r = statement.bound_r;
 
@@ -680,11 +704,10 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         for j in 0..samples_required {
             let rho = rho_vec[j];
             // Evaluate the private polynomials at rho.
-            // Unlike the other polynomials we are evaluating (a*r) and (v*p) can exceed 2^128 (for
-            // large q) so we split the polynomials in this section into upper and lower parts to
-            // avoid overflow. We use base q as this will  be convenient in the following
-            // calculations and we don't mind the smaller part exceeding q so long as it doesn't
-            // overflow the 128bit type.
+            // Unlike the other polynomials we are evaluating (a*r) and (v*p) can exceed 2^128 (for large q) so we
+            // split the polynomials in this section into upper and lower parts to avoid overflow.
+            // We use base q as this will  be convenient in the following calculations and we don't
+            // mind the smaller part exceeding q so long as it doesn't overflow the 128bit type.
             //
             // We make the upper part signed so we can represent negative numbers.
             let mut arrho_upper = 0i128;
@@ -752,8 +775,8 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         // We can do similarly for v(rho)*p(rho) and e(rho) is just a private vector times the
         // powers of rho.
         // The concatenation of these public vectors we now write into the public_vec for the inner
-        // product proof. Followed by the public half of -q*wrho i.e. just the scalar -q (with the
-        // relevant tau powers). The expected result of the inner product is also computed here.
+        // product proof. Followed by the public half of -q*wrho i.e. just the scalar -q (with the relevant tau powers).
+        // The expected result of the inner product is also computed here.
         let (mut public_vec, mut result) = create_public_vec(
             &rho_vec,
             &arho_vec,
@@ -880,10 +903,9 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
         proof: &RlweRelationProof,
         transcript: &mut impl Transcript,
     ) -> status::Status {
-        check_statement_can_be_handled(statement, self.n)?;
+        let q = check_statement_can_be_handled(statement, self.n)?;
 
         let n = self.n;
-        let q = statement.q;
         let bound_e = statement.bound_e;
         let bound_r = statement.bound_r;
 
@@ -931,8 +953,7 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
         let (arho_vec, crho_vec, prho_vec) =
             evaluate_public_polynomials(&rho_vec, &a, &c, n, q, samples_required);
 
-        // We will use powers of tau to linearly combine the require polynomial evaluations into one
-        // vector.
+        // We will use powers of tau to linearly combine the require polynomial evaluations into one vector.
         let mut buf = [0u8; 16];
         transcript.challenge_bytes(b"tau", &mut buf);
         let tau = Scalar::from(u128::from_le_bytes(buf));
@@ -1096,6 +1117,41 @@ mod tests {
     }
 
     #[test]
+    fn test_derive_q_from_qs() -> googletest::Result<()> {
+        assert!(derive_q_from_qs(&[])
+            .err()
+            .expect("Empty qs should be rejected.")
+            .message()
+            .contains("at least one modulus"));
+        assert!(derive_q_from_qs(&[1000_000_009, 0])
+            .err()
+            .expect("Zero modulus should be rejected.")
+            .message()
+            .contains("positive"));
+        assert!(derive_q_from_qs(&[1000_000_009, 1000_000_009])
+            .err()
+            .expect("Duplicate moduli should be rejected.")
+            .message()
+            .contains("distinct"));
+        assert!(derive_q_from_qs(&[1000_000_009, 1000_000_033, 1000_000_009])
+            .err()
+            .expect("Non-adjacent duplicate moduli should be rejected.")
+            .message()
+            .contains("distinct"));
+        assert!(derive_q_from_qs(&[281474976546817, 281474975662081, 281474975563777])
+            .err()
+            .expect("Product overflowing u128 should be rejected.")
+            .message()
+            .contains("overflows u128"));
+
+        verify_eq!(derive_q_from_qs(&[1000_000_009])?, 1000_000_009u128)?;
+        let q1 = 281474976546817u64;
+        let q2 = 281474975662081u64;
+        verify_eq!(derive_q_from_qs(&[q1, q2])?, (q1 as u128) * (q2 as u128))?;
+        Ok(())
+    }
+
+    #[test]
     fn test_check_statement_can_be_handled_verifies_n() -> googletest::Result<()> {
         // We create an ahe_parameters instance to get the context reference and moduli objects.
         let qvec = vec![288230376151760897];
@@ -1104,7 +1160,6 @@ mod tests {
             create_public_parameters(12, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4096;
-        let q = 288230376151760897;
         let moduli = get_moduli(&ahe_parameters);
 
         let poly_buffer = [1; 4096];
@@ -1118,7 +1173,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1142,7 +1196,6 @@ mod tests {
             create_public_parameters(12, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4096;
-        let q = (q1 as u128) * (q2 as u128);
         let moduli = get_moduli(&ahe_parameters);
 
         let poly_buffer = [1; 4096];
@@ -1156,7 +1209,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1179,7 +1231,6 @@ mod tests {
             create_public_parameters(12, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4096;
-        let q = (q1 as u128) * (q2 as u128);
         let moduli = get_moduli(&ahe_parameters);
 
         let poly_buffer = [1; 4096];
@@ -1193,11 +1244,12 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
-        Ok(check_statement_can_be_handled(&statement, 4096)?)
+        let derived_q = check_statement_can_be_handled(&statement, 4096)?;
+        verify_eq!(derived_q, (q1 as u128) * (q2 as u128))?;
+        Ok(())
     }
 
     #[test]
@@ -1209,7 +1261,6 @@ mod tests {
             create_public_parameters(12, 14001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4096;
-        let q = 40961;
         let moduli = get_moduli(&ahe_parameters);
 
         let poly_buffer = [1; 4096];
@@ -1223,7 +1274,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1231,6 +1281,65 @@ mod tests {
         assert!(check_statement_can_be_handled(&statement, 4096).err()
         .expect("These parameters required too many MAX_RHOS so this should have returned an error.")
         .message().contains("samples"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_statement_can_be_handled_rejects_u128_overflow_from_context(
+    ) -> googletest::Result<()> {
+        // Three 48-bit NTT-friendly primes whose product (~144 bits) overflows u128.
+        let overflow_qvec = vec![281474976546817u64, 281474975662081u64, 281474975563777u64];
+        let seed_wrapper = generate_seed()?;
+        let overflow_params =
+            create_public_parameters(12, 54001, &overflow_qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let n = 4096;
+        let overflow_moduli = get_moduli(&overflow_params);
+        let poly_buffer = [1; 4096];
+        let a = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &overflow_moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &overflow_moduli)?;
+        let statement = RlweRelationProofStatement {
+            n,
+            context: get_rns_context_ref(&overflow_params),
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        assert!(check_statement_can_be_handled(&statement, n)
+            .err()
+            .expect("3-prime RNS context overflowing u128 should be rejected.")
+            .message()
+            .contains("overflows u128"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_statement_can_be_handled_rejects_duplicate_moduli_from_context(
+    ) -> googletest::Result<()> {
+        let dup_qvec = vec![281474975662081u64, 281474975662081u64];
+        let seed_wrapper = generate_seed()?;
+        let dup_params =
+            create_public_parameters(12, 54001, &dup_qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let n = 4096;
+        let dup_moduli = get_moduli(&dup_params);
+        let poly_buffer = [1; 4096];
+        let a = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &dup_moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &dup_moduli)?;
+        let statement = RlweRelationProofStatement {
+            n,
+            context: get_rns_context_ref(&dup_params),
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        assert!(check_statement_can_be_handled(&statement, n)
+            .err()
+            .expect("Duplicate moduli in RNS context should be rejected.")
+            .message()
+            .contains("distinct"));
         Ok(())
     }
 
@@ -1321,7 +1430,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -1342,7 +1450,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1367,7 +1474,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [-1, -2, -3, -4];
@@ -1388,7 +1494,6 @@ mod tests {
             a: &a,
             flip_a: true,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1413,7 +1518,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -1434,7 +1538,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1482,7 +1585,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -1503,7 +1605,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1562,7 +1663,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -1583,7 +1683,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
@@ -1645,7 +1744,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -1666,7 +1764,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };
