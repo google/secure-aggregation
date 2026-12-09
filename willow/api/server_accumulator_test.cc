@@ -47,6 +47,12 @@ std::string PrefixedNonce(const std::string& suffix) {
   return std::string(kTimestampPrefix, kTimestampPrefixSize) + suffix;
 }
 
+// Creates a nonce with the given 4-byte prefix followed by the suffix.
+std::string PrefixedNonceWithPrefix(
+    const char (&prefix)[kTimestampPrefixSize + 1], const std::string& suffix) {
+  return std::string(prefix, kTimestampPrefixSize) + suffix;
+}
+
 AggregationConfigProto CreateValidConfig() {
   AggregationConfigProto config;
   VectorConfig vector_config;
@@ -564,6 +570,175 @@ TEST_F(ServerAccumulatorTest, FinalizesAndDecryptsCorrectly) {
                                                partial_decryption_response));
 
   EXPECT_EQ(result, encoded_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesWithVaryingPrefixesMergesAndFinalizes) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+
+  // Batch 1 contains extreme 4-byte prefixes and a suffix ("nonce15") ordered
+  // between "nonce1" and "nonce2" whose prefix sorts after both.
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg1, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\x00\x00\x00\x00", "nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg2, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\x00\x00\x00\x01", "nonce2")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg3, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\xff\xff\xff\xff", "nonce15")));
+
+  ClientMessageRange batch1;
+  *batch1.add_client_messages() = msg2;
+  *batch1.add_client_messages() = msg3;
+  *batch1.add_client_messages() = msg1;
+  batch1.mutable_nonce_range()->set_start("nonce1");
+  batch1.mutable_nonce_range()->set_end("nonce3");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(batch1));
+
+  // Batch 2 is adjacent to batch 1 and processed in a separate accumulator.
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto accumulator2,
+                              ServerAccumulator::Create(config_));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg4, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\x7f\x00\x00\x00", "nonce3")));
+  ClientMessageRange batch2;
+  *batch2.add_client_messages() = msg4;
+  batch2.mutable_nonce_range()->set_start("nonce3");
+  batch2.mutable_nonce_range()->set_end("nonce4");
+  SECAGG_ASSERT_OK(accumulator2->ProcessClientMessages(batch2));
+
+  SECAGG_ASSERT_OK(accumulator_->Merge(std::move(accumulator2)));
+
+  // Batch 3 is non-adjacent and merged during Finalize().
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg5, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\x40\x00\x00\x00", "nonce5")));
+  ClientMessageRange batch3;
+  *batch3.add_client_messages() = msg5;
+  batch3.mutable_nonce_range()->set_start("nonce5");
+  batch3.mutable_nonce_range()->set_end("nonce6");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(batch3));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto serialized_state,
+                              accumulator_->ToSerializedState());
+  ServerAccumulatorState state;
+  ASSERT_TRUE(state.ParseFromString(serialized_state));
+  ASSERT_EQ(state.verifier_states_size(), 2);
+  EXPECT_EQ(state.verifier_states(0).nonce_lower_bound(), "nonce1");
+  EXPECT_EQ(state.verifier_states(0).nonce_upper_bound(), "nonce3");
+  EXPECT_EQ(state.verifier_states(1).nonce_lower_bound(), "nonce5");
+  EXPECT_EQ(state.verifier_states(1).nonce_upper_bound(), "nonce5");
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+
+  willow::EncodedData expected_data = {
+      {"test_vector", {5, 10, 15, 20, 25, 30, 35, 40, 45, 50}}};
+  EXPECT_EQ(result, expected_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesSkipsDuplicateSuffixWithDifferentPrefix) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg1, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\x00\x00\x00\x00", "nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg2, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\xff\xff\xff\xff", "nonce1")));
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = msg1;
+  *messages.add_client_messages() = msg2;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce2");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+
+  // Only one contribution with suffix "nonce1" should be included.
+  EXPECT_EQ(result, encoded_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesWithShortNoncesMergesAndFinalizes) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg1,
+      GenerateClientContribution(config_, encoded_data, public_key_, "a"));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg2,
+      GenerateClientContribution(config_, encoded_data, public_key_, "b123"));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg3,
+      GenerateClientContribution(config_, encoded_data, public_key_, "c"));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto msg4, GenerateClientContribution(
+                     config_, encoded_data, public_key_,
+                     PrefixedNonceWithPrefix("\xff\xff\xff\xff", "d")));
+
+  ClientMessageRange batch1;
+  *batch1.add_client_messages() = msg2;
+  *batch1.add_client_messages() = msg1;
+  batch1.mutable_nonce_range()->set_start("a");
+  batch1.mutable_nonce_range()->set_end("c");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(batch1));
+
+  ClientMessageRange batch2;
+  *batch2.add_client_messages() = msg4;
+  *batch2.add_client_messages() = msg3;
+  batch2.mutable_nonce_range()->set_start("c");
+  batch2.mutable_nonce_range()->set_end("e");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(batch2));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+
+  willow::EncodedData expected_data = {
+      {"test_vector", {4, 4, 4, 4, 4, 4, 4, 4, 4, 4}}};
+  EXPECT_EQ(result, expected_data);
 }
 
 }  // namespace
