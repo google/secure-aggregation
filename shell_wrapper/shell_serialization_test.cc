@@ -153,5 +153,37 @@ TEST(ShellSerializationTest, DeserializeRnsPolynomialFromBytes) {
   EXPECT_EQ(poly, *(poly_wrapper.ptr));
 }
 
+TEST(ShellSerializationTest,
+     DeserializeRnsPolynomialFromBytesRejectsOutOfRangeCoefficient) {
+  constexpr int kT = 2;  // Dummy plaintext modulus.
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto rns_context,
+                              RnsContext::Create(kLogN, kQs,
+                                                 /*ps=*/{}, kT));
+  auto moduli = rns_context.MainPrimeModuli();
+  auto moduli_wrapper =
+      ModuliWrapper{.moduli = moduli.data(), .len = moduli.size()};
+  auto prng = rlwe::testing::TestingPrng(0);
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto poly, RnsPolynomial::SampleUniform(kLogN, &prng, moduli));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto serialized_proto, poly.Serialize(moduli));
+
+  // Replace the first modulus's coefficient vector with one containing a
+  // non-canonical value equal to the modulus.
+  std::vector<ModularInt> coeffs = poly.Coeffs()[0];
+  coeffs[0] = ModularInt(moduli[0]->Modulus());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string out_of_range_bytes,
+      ModularInt::SerializeVector(coeffs, moduli[0]->ModParams()));
+  serialized_proto.set_coeff_vectors(0, std::move(out_of_range_bytes));
+
+  std::string serialized_bytes;
+  ASSERT_TRUE(serialized_proto.SerializeToString(&serialized_bytes));
+  RnsPolynomialWrapper poly_wrapper = CreateEmptyRnsPolynomialWrapper();
+  EXPECT_THAT(
+      UnwrapFfiStatus(DeserializeRnsPolynomialFromBytes(
+          ToRustSlice(serialized_bytes), moduli_wrapper, &poly_wrapper)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("modulus")));
+}
+
 }  // namespace
 }  // namespace secure_aggregation
