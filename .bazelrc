@@ -6,3 +6,7 @@ build --repo_env=CXX=clang++
 
 # retry transient network timeouts when downloading external repositories
 build --http_connector_attempts=3
+
+# use a hermetic Java 21 runtime instead of the host local_jdk
+build --java_runtime_version=remotejdk_21
+build --tool_java_runtime_version=remotejdk_21
