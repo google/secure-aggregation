@@ -23,6 +23,23 @@ use std::rc::Rc;
 use vahe_traits::{EncryptVerify, HasVahe, VaheBase};
 use verifier_traits::Verifier;
 
+/// Size in bytes of the leading timestamp prefix stripped from nonces when
+/// partitioning ranges and tracking `VerifierState` nonce bounds.
+pub const TIMESTAMP_PREFIX_SIZE: usize = 4;
+
+/// Returns the nonce suffix used for range partitioning and `VerifierState`
+/// nonce-bound tracking.
+///
+/// Nonces longer than `TIMESTAMP_PREFIX_SIZE` have their leading timestamp
+/// prefix stripped; shorter nonces are returned unchanged.
+pub fn strip_timestamp_prefix(nonce: &[u8]) -> &[u8] {
+    if nonce.len() > TIMESTAMP_PREFIX_SIZE {
+        &nonce[TIMESTAMP_PREFIX_SIZE..]
+    } else {
+        nonce
+    }
+}
+
 /// The verifier struct, containing a WillowCommon instance.
 pub struct DefaultVerifier<Vahe: VaheBase> {
     pub vahe: Rc<Vahe>,
@@ -164,9 +181,14 @@ where
 {
     type VerifierState = VerifierState<Vahe>;
 
-    /// Verifies the proof and if verification succeeds, adds the partial decryption ciphertext to the sum. If verification fails, returns a PermissionDenied error and does not modify the state.
-    /// On success, expands the interval `state.nonce_bounds` to include `contribution.nonce`. Fails if `state.nonce_bounds` already contains `contribution.nonce`.
-    /// It is therefore best to call this function on contributions in nonce order.
+    /// Verifies the proof against the full `contribution.nonce` and if verification succeeds, adds
+    /// the partial decryption ciphertext to the sum. If verification fails, returns a
+    /// PermissionDenied error and does not modify the state.
+    /// On success, expands the interval `state.nonce_bounds` to include the prefix-stripped nonce
+    /// (`strip_timestamp_prefix(&contribution.nonce)`). Fails if `state.nonce_bounds` already
+    /// contains that key.
+    /// It is therefore best to call this function on contributions sorted by
+    /// `strip_timestamp_prefix(&contribution.nonce)`.
     fn verify_and_include(
         &self,
         contribution: DecryptionRequestContribution<Vahe>,
@@ -177,14 +199,15 @@ where
             &contribution.partial_dec_ciphertext,
             &contribution.nonce,
         )?;
+        let bounds_nonce = strip_timestamp_prefix(&contribution.nonce);
         if let Some(ref mut state) = state.0 {
             state.validate()?;
-            let smaller_than_left = &contribution.nonce < &state.nonce_bounds.0;
-            let larger_than_right = &contribution.nonce > &state.nonce_bounds.1;
+            let smaller_than_left = bounds_nonce < state.nonce_bounds.0.as_slice();
+            let larger_than_right = bounds_nonce > state.nonce_bounds.1.as_slice();
             if smaller_than_left {
-                state.nonce_bounds.0 = contribution.nonce;
+                state.nonce_bounds.0 = bounds_nonce.to_vec();
             } else if larger_than_right {
-                state.nonce_bounds.1 = contribution.nonce;
+                state.nonce_bounds.1 = bounds_nonce.to_vec();
             } else {
                 return Err(status::failed_precondition("`contribution.nonce` lies within the interval of nonces already processed. To avoid this, sort contributions by nonce."))?;
             }
@@ -193,9 +216,10 @@ where
                 &mut state.partial_dec_ciphertext_sum,
             )?;
         } else {
+            let bounds_nonce = bounds_nonce.to_vec();
             state.0 = Some(NonemptyVerifierState {
                 partial_dec_ciphertext_sum: contribution.partial_dec_ciphertext,
-                nonce_bounds: (contribution.nonce.clone(), contribution.nonce),
+                nonce_bounds: (bounds_nonce.clone(), bounds_nonce),
             });
         }
         Ok(())
@@ -340,6 +364,56 @@ mod tests {
         Ok(VerifierTestSetup { verifier, decryption_request_contribution })
     }
 
+    fn setup_with_nonces(
+        nonces: &[&[u8]],
+    ) -> Result<
+        (DefaultVerifier<ShellVahe>, Vec<DecryptionRequestContribution<ShellVahe>>),
+        status::StatusError,
+    > {
+        let max_number_of_clients = nonces.len().max(1) as i64;
+        let aggregation_config = generate_aggregation_config(
+            DEFAULT_VECTOR_ID.to_string(),
+            16,
+            10,
+            1,
+            max_number_of_clients,
+        );
+        let max_number_of_decryptors = aggregation_config.max_number_of_decryptors;
+
+        let kahe = Rc::new(ShellKahe::new(
+            create_shell_kahe_config(&aggregation_config)?,
+            CONTEXT_STRING,
+        )?);
+        let vahe = Rc::new(ShellVahe::new(
+            create_shell_ahe_config(max_number_of_decryptors)?,
+            CONTEXT_STRING,
+        )?);
+
+        let client =
+            DefaultClient::new_with_randomly_generated_seed(Rc::clone(&kahe), Rc::clone(&vahe))?;
+        let mut decryptor_state = DecryptorState::default();
+        let decryptor = SingleDecryptor::new_with_randomly_generated_seed(Rc::clone(&vahe))?;
+        let accumulator =
+            DefaultCiphertextAccumulator { kahe: Rc::clone(&kahe), vahe: Rc::clone(&vahe) };
+        let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+        let public_key = decryptor.create_public_key(&mut decryptor_state)?;
+
+        let client_plaintext = HashMap::from([(
+            DEFAULT_VECTOR_ID,
+            [1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1].as_slice(),
+        )]);
+        let mut contributions = Vec::with_capacity(nonces.len());
+        for nonce in nonces {
+            let client_message =
+                client.create_client_message(&client_plaintext, &public_key, nonce)?;
+            let (_, decryption_request_contribution) =
+                accumulator.split_client_message(client_message)?;
+            contributions.push(decryption_request_contribution);
+        }
+
+        Ok((verifier, contributions))
+    }
+
     #[gtest]
     fn verify_and_include_fails_if_nonce_already_processed() -> googletest::Result<()> {
         let setup = setup()?;
@@ -479,5 +553,110 @@ mod tests {
         verify_eq!(verifier_state_roundtrip.0.as_ref().unwrap().nonce_bounds, nonce_bounds_before)?;
 
         Ok(())
+    }
+
+    #[gtest]
+    fn strip_timestamp_prefix_handles_prefixed_and_short_nonces() -> googletest::Result<()> {
+        verify_eq!(strip_timestamp_prefix(b""), b"")?;
+        verify_eq!(strip_timestamp_prefix(b"a"), b"a")?;
+        verify_eq!(strip_timestamp_prefix(b"abcd"), b"abcd")?;
+        verify_eq!(strip_timestamp_prefix(b"abcde"), b"e")?;
+        verify_eq!(strip_timestamp_prefix(b"\x00\x00\x00\x01nonce1"), b"nonce1")
+    }
+
+    #[gtest]
+    fn verify_and_include_tracks_prefix_stripped_nonce_bounds_and_merges() -> googletest::Result<()>
+    {
+        let nonces: &[&[u8]] =
+            &[b"\x00\x00\x00\x00a1", b"\xff\xff\xff\xffa2", b"\x55\x55\x55\x55b1"];
+        let (verifier, mut contributions) = setup_with_nonces(nonces)?;
+        let c3 = contributions.pop().unwrap();
+        let c2 = contributions.pop().unwrap();
+        let c1 = contributions.pop().unwrap();
+
+        let mut state_1 = VerifierState::default();
+        verifier.verify_and_include(c1, &mut state_1)?;
+        verifier.verify_and_include(c2, &mut state_1)?;
+        verify_eq!(state_1.0.as_ref().unwrap().nonce_bounds, (b"a1".to_vec(), b"a2".to_vec()))?;
+
+        let mut state_2 = VerifierState::default();
+        verifier.verify_and_include(c3, &mut state_2)?;
+        verify_eq!(state_2.0.as_ref().unwrap().nonce_bounds, (b"b1".to_vec(), b"b1".to_vec()))?;
+
+        let merged = verifier.merge_states(state_1, state_2)?;
+        verify_eq!(merged.0.as_ref().unwrap().nonce_bounds, (b"a1".to_vec(), b"b1".to_vec()))
+    }
+
+    #[gtest]
+    fn verify_and_include_rejects_duplicate_or_in_range_suffix_with_different_prefix(
+    ) -> googletest::Result<()> {
+        let nonces: &[&[u8]] = &[
+            b"\x00\x00\x00\x00s1",
+            b"\xff\xff\xff\xffs1",
+            b"\x00\x00\x00\x01s3",
+            b"\x80\x00\x00\x00s2",
+        ];
+        let (verifier, mut contributions) = setup_with_nonces(nonces)?;
+        let c_mid = contributions.pop().unwrap();
+        let c_high = contributions.pop().unwrap();
+        let c_dup = contributions.pop().unwrap();
+        let c_low = contributions.pop().unwrap();
+
+        let mut state = VerifierState::default();
+        verifier.verify_and_include(c_low, &mut state)?;
+        verify_that!(
+            verifier.verify_and_include(c_dup, &mut state),
+            status_is(status::StatusErrorCode::FAILED_PRECONDITION)
+                .with_message(contains_substring("already processed."))
+        )?;
+
+        verifier.verify_and_include(c_high, &mut state)?;
+        verify_eq!(state.0.as_ref().unwrap().nonce_bounds, (b"s1".to_vec(), b"s3".to_vec()))?;
+
+        verify_that!(
+            verifier.verify_and_include(c_mid, &mut state),
+            status_is(status::StatusErrorCode::FAILED_PRECONDITION)
+                .with_message(contains_substring("already processed."))
+        )
+    }
+
+    #[gtest]
+    fn verify_and_include_handles_short_nonces() -> googletest::Result<()> {
+        let nonces: &[&[u8]] = &[b"a", b"abcd", b"\x00\x00\x00\x01a", b"b"];
+        let (verifier, mut contributions) = setup_with_nonces(nonces)?;
+        let c_b = contributions.pop().unwrap();
+        let c_prefixed_a = contributions.pop().unwrap();
+        let c_abcd = contributions.pop().unwrap();
+        let c_a = contributions.pop().unwrap();
+
+        let mut state_1 = VerifierState::default();
+        verifier.verify_and_include(c_a, &mut state_1)?;
+        verifier.verify_and_include(c_abcd, &mut state_1)?;
+        verify_eq!(state_1.0.as_ref().unwrap().nonce_bounds, (b"a".to_vec(), b"abcd".to_vec()))?;
+
+        // A prefixed nonce with suffix "a" collides with the short nonce "a".
+        verify_that!(
+            verifier.verify_and_include(c_prefixed_a, &mut state_1),
+            status_is(status::StatusErrorCode::FAILED_PRECONDITION)
+                .with_message(contains_substring("already processed."))
+        )?;
+
+        let mut state_2 = VerifierState::default();
+        verifier.verify_and_include(c_b, &mut state_2)?;
+        let merged = verifier.merge_states(state_1, state_2)?;
+        verify_eq!(merged.0.as_ref().unwrap().nonce_bounds, (b"a".to_vec(), b"b".to_vec()))
+    }
+
+    #[gtest]
+    fn verify_and_include_binds_proof_to_full_nonce() -> googletest::Result<()> {
+        let (verifier, mut contributions) = setup_with_nonces(&[b"\x00\x00\x00\x00s1"])?;
+        let mut contribution = contributions.pop().unwrap();
+        contribution.nonce = b"\x00\x00\x00\x01s1".to_vec();
+
+        let mut state = VerifierState::default();
+        verify_that!(
+            verifier.verify_and_include(contribution, &mut state),
+            status_is(status::StatusErrorCode::PERMISSION_DENIED)
+        )
     }
 }

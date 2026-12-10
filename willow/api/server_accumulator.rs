@@ -17,7 +17,7 @@ use aggregation_config::AggregationConfig;
 use aggregation_config_rust_proto::AggregationConfigProto;
 use ahe_traits::AheBase;
 use default_accumulator::{CiphertextAccumulatorState, DefaultCiphertextAccumulator};
-use default_verifier::{DefaultVerifier, VerifierState};
+use default_verifier::{strip_timestamp_prefix, DefaultVerifier, VerifierState};
 use kahe_traits::KaheBase;
 use messages::{ClientMessage, FinalizedPartialDecryption, PartialDecryptionResponse};
 use messages_rust_proto::PartialDecryptionResponse as PartialDecryptionResponseProto;
@@ -253,7 +253,11 @@ impl ServerAccumulator {
         mut client_messages: Vec<ClientMessage<ShellKahe, ShellVahe>>,
         nonce_range: Range<Vec<u8>>,
     ) -> Result<(), StatusError> {
-        client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+        // Sort by the prefix-stripped nonce suffix so contributions are processed
+        // in the same order used for `nonce_range` checks and
+        // `VerifierState` nonce-bound tracking.
+        client_messages
+            .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
         // Check that `nonce_range` does not overlap with any range already processed.
         if self.ranges_processed.overlaps(&nonce_range) {
             return Err(status::invalid_argument(&format!(
@@ -268,13 +272,8 @@ impl ServerAccumulator {
         // The nonce range boundaries are derived from the random suffix of the
         // nonce (i.e., without the 4-byte timestamp prefix). To compare message
         // nonces against these boundaries, we strip the same prefix.
-        const TIMESTAMP_PREFIX_SIZE: usize = 4;
         for message in client_messages {
-            let nonce_suffix = if message.nonce.len() > TIMESTAMP_PREFIX_SIZE {
-                &message.nonce[TIMESTAMP_PREFIX_SIZE..]
-            } else {
-                &message.nonce[..]
-            };
+            let nonce_suffix = strip_timestamp_prefix(&message.nonce);
             if nonce_suffix < nonce_range.start.as_slice()
                 || nonce_suffix >= nonce_range.end.as_slice()
             {
