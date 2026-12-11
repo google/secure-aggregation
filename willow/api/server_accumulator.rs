@@ -327,14 +327,19 @@ impl ServerAccumulator {
             .map_err(|e| status::internal(&format!("Failed to parse ClientMessageRange: {}", e)))?;
         std::mem::drop(client_messages); // Release memory early. `client_messages` can be huge.
         if !client_range_proto.client_messages().is_empty() {
-            let client_messages: Result<Vec<_>, _> = client_range_proto
-                .client_messages()
-                .iter()
-                .map(|m| ClientMessage::from_proto(m, &self.accumulator))
-                .collect();
             let nonce_range = nonce_range_from_proto(client_range_proto.nonce_range())?;
+            let mut client_messages =
+                Vec::with_capacity(client_range_proto.client_messages().len());
+            for message in client_range_proto.client_messages().iter() {
+                match ClientMessage::from_proto(message, &self.accumulator) {
+                    Ok(client_message) => client_messages.push(client_message),
+                    Err(status) => {
+                        eprintln!("Failed to parse client message: {}", status);
+                    }
+                }
+            }
             std::mem::drop(client_range_proto);
-            self.process_client_messages(client_messages?, nonce_range)?;
+            self.process_client_messages(client_messages, nonce_range)?;
         }
         Ok(())
     }
