@@ -301,6 +301,10 @@ FfiStatus AddInPlace(const AhePublicParameters& params,
     return MakeFfiStatus(absl::InvalidArgumentError(
         secure_aggregation::kNullPointerErrorMessage));
   }
+  if (in.ptr->IsNttForm() != out->ptr->IsNttForm()) {
+    return MakeFfiStatus(absl::InvalidArgumentError(
+        "`in` and `out` must have the same NTT form."));
+  }
   return MakeFfiStatus(
       out->ptr->AddInPlace(*in.ptr, params.rlwe_public_parameter->Moduli()));
 }

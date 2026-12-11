@@ -153,8 +153,11 @@ cc_test(
         ":shell_testing_decryptor_cc",
         "@googletest//:gtest_main",
         "@abseil-cpp//absl/status",
+        "@shell-encryption//shell_encryption/rns:rns_serialization_cc_proto",
         "//ffi_utils:status_matchers",
+        "//willow/proto/shell:shell_ciphertexts_cc_proto",
         "//willow/proto/willow:aggregation_config_cc_proto",
+        "//willow/proto/willow:messages_cc_proto",
     ],
 )
 

@@ -20,7 +20,10 @@
 #include "ffi_utils/status_matchers.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "shell_encryption/rns/rns_serialization.pb.h"
+#include "willow/proto/shell/ciphertexts.pb.h"
 #include "willow/proto/willow/aggregation_config.pb.h"
+#include "willow/proto/willow/messages.pb.h"
 
 namespace secure_aggregation {
 namespace {
@@ -57,6 +60,61 @@ TEST(ShellTestingDecryptorTest, InvalidAggregationConfig) {
   // Initialization fails because aggregation config is invalid.
   EXPECT_THAT(testing::ShellTestingDecryptor::Create(config_proto),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(ShellTestingDecryptorTest,
+     VerifyAndAggregateKeyContributionsRejectsDuplicateAndNonNttShares) {
+  willow::AggregationConfigProto config;
+  config.set_max_number_of_decryptors(1);
+  config.set_max_number_of_clients(1);
+  config.set_max_decryptor_dropouts(0);
+  config.set_key_id("test_key");
+  auto& vector_config = (*config.mutable_vector_configs())["test_vec"];
+  vector_config.set_length(10);
+  vector_config.set_bound(100);
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto decryptor1,
+                              testing::ShellTestingDecryptor::Create(config));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto decryptor2,
+                              testing::ShellTestingDecryptor::Create(config));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(willow::SetupContribution contrib1,
+                              decryptor1->CreateSetupContribution());
+  SECAGG_ASSERT_OK_AND_ASSIGN(willow::SetupContribution contrib2,
+                              decryptor2->CreateSetupContribution());
+
+  // Duplicate contribution [D1, D1] is rejected.
+  willow::VerifyKeyContributionsRequest duplicate_req;
+  *duplicate_req.add_key_contributions() = contrib1.key_contribution();
+  *duplicate_req.add_key_contributions() = contrib1.key_contribution();
+  EXPECT_THAT(decryptor1->VerifyAndAggregateKeyContributions(duplicate_req),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Duplicate among distinct contributions [D1, D2, D1] is rejected.
+  willow::VerifyKeyContributionsRequest duplicate_mixed_req;
+  *duplicate_mixed_req.add_key_contributions() = contrib1.key_contribution();
+  *duplicate_mixed_req.add_key_contributions() = contrib2.key_contribution();
+  *duplicate_mixed_req.add_key_contributions() = contrib1.key_contribution();
+  EXPECT_THAT(
+      decryptor1->VerifyAndAggregateKeyContributions(duplicate_mixed_req),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Non-NTT public key share is rejected.
+  willow::VerifyKeyContributionsRequest non_ntt_req;
+  willow::KeyContribution* non_ntt_kc = non_ntt_req.add_key_contributions();
+  *non_ntt_kc = contrib1.key_contribution();
+  non_ntt_kc->mutable_public_key_share()->mutable_poly()->set_is_ntt(false);
+  EXPECT_THAT(decryptor1->VerifyAndAggregateKeyContributions(non_ntt_req),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Distinct valid contributions [D1, D2] succeed.
+  willow::VerifyKeyContributionsRequest valid_req;
+  *valid_req.add_key_contributions() = contrib1.key_contribution();
+  *valid_req.add_key_contributions() = contrib2.key_contribution();
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::ShellAhePublicKey pk,
+      decryptor1->VerifyAndAggregateKeyContributions(valid_req));
+  EXPECT_TRUE(pk.has_poly());
 }
 
 }  // namespace

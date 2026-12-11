@@ -149,6 +149,27 @@ TEST(ShellTypesTest, AddErrors) {
       .ptr = std::make_unique<std::vector<RnsPolynomial>>(
           std::vector<RnsPolynomial>{std::move(c1), std::move(c2)})};
   SECAGG_EXPECT_OK(UnwrapFfiStatus(AddInPlaceVec(moduli_wrapper, &a, &c)));
+
+  // Mismatched NTT/coefficient forms must fail.
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial coeff_poly,
+      RnsPolynomial::CreateZero(kLogN, moduli, /*is_ntt=*/false));
+  RnsPolynomialWrapper coeff_pw = {
+      .ptr = std::make_unique<RnsPolynomial>(std::move(coeff_poly))};
+  EXPECT_THAT(UnwrapFfiStatus(AddInPlace(moduli_wrapper, &coeff_pw, &pw2)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("NTT")));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(RnsPolynomial mixed_ntt,
+                              RnsPolynomial::CreateOne(kLogN, moduli));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial mixed_coeff,
+      RnsPolynomial::CreateZero(kLogN, moduli, /*is_ntt=*/false));
+  RnsPolynomialVecWrapper mixed = {
+      .ptr = std::make_unique<std::vector<RnsPolynomial>>(
+          std::vector<RnsPolynomial>{std::move(mixed_ntt),
+                                     std::move(mixed_coeff)})};
+  EXPECT_THAT(UnwrapFfiStatus(AddInPlaceVec(moduli_wrapper, &mixed, &c)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("NTT")));
 }
 
 TEST(ShellTypesTest, WriteSmallRnsPolynomialToBufferKahe) {
