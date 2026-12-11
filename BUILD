@@ -38,6 +38,5 @@ licenses(["notice"])
 exports_files(
     [
         "LICENSE",
-        "protobuf_syn.patch",
     ],
 )

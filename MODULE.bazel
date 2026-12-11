@@ -3,57 +3,35 @@
 module(
     name = "secure_aggregation",
     version = "0.0.0",
-    compatibility_level = 1,
+    bazel_compatibility = [">=8.0.0"],
 )
 
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_cc", version = "0.2.16")
-bazel_dep(name = "rules_rust", version = "0.68.1")
-bazel_dep(name = "rules_python", version = "1.9.0")
-bazel_dep(name = "protobuf", version = "33.1")
-archive_override(
-    # Patches protobuf to make the Rust libraries visible. See
-    # https://github.com/protocolbuffers/protobuf/issues/23866.
-    module_name = "protobuf",
-    integrity = "sha256-F4n12LZfTcM249HtTdCAw3iK35iU7Ei61GTtjK3cS4Y=",
-    patch_strip = 1,
-    patches = ["//:protobuf_syn.patch"],
-    strip_prefix = "protobuf-9151e03956a34b795ca0d58e19d8a9991904b459",
-    urls = ["https://github.com/google/protobuf/archive/9151e03956a34b795ca0d58e19d8a9991904b459.zip"],
-)
-
-bazel_dep(name = "abseil-cpp", version = "20260107.0")
-bazel_dep(name = "googletest", version = "1.17.0.bcr.2")
-bazel_dep(name = "tink_cc", version = "2.4.0")
-archive_override(
-    module_name = "tink_cc",
-    integrity = "sha256-jzhD0HxEC3Qm4NIX663zXRZRkbuNwgnpwvhE2/sAOBE=",
-    strip_prefix = "tink-cc-c3deba7cc1ceccbeab35b60e7ffd045c4b0842b2",
-    urls = [
-        "https://github.com/tink-crypto/tink-cc/archive/c3deba7cc1ceccbeab35b60e7ffd045c4b0842b2.zip",
-    ],
-)
+bazel_dep(name = "rules_cc", version = "0.2.30")
+# Pinned to 0.69.0 (Rust 1.93.1) to match protobuf 38.0-rc1's checked-in
+# Cargo.Bazel.lock (rules_rust 0.70.0+ bumps cargo-bazel 0.17 -> 0.18,
+# invalidating protobuf's lockfile digest).
+bazel_dep(name = "rules_rust", version = "0.69.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
+# 38.0-rc1 fixes external-repo short_path ("../") in rust_proto_library's aspect.
+bazel_dep(name = "protobuf", version = "38.0-rc1")
+bazel_dep(name = "abseil-cpp", version = "20260817.0")
+bazel_dep(name = "googletest", version = "1.18.0.bcr.1")
+bazel_dep(name = "tink_cc", version = "3.0.0")
 
 bazel_dep(name = "shell-encryption", version = "0.0.0")
 archive_override(
     module_name = "shell-encryption",
-    integrity = "sha256-2rPwT9YWCS8IgN+bFDAU6Pc7QJ/iiP0nXV98JqlYBeE=",
-    strip_prefix = "shell-encryption-6b521659f4bb37d88ccb981f30319c29c373c06f",
+    integrity = "sha256-+WCtjRb+YxyDANaEiIsB3vHCkwpBVIOfVsZ8FRuoBCY=",
+    strip_prefix = "shell-encryption-1272f713c6ac04616b9a16ed962e02c9cd408a73",
     urls = [
-        "https://github.com/google/shell-encryption/archive/6b521659f4bb37d88ccb981f30319c29c373c06f.zip",
+        "https://github.com/google/shell-encryption/archive/1272f713c6ac04616b9a16ed962e02c9cd408a73.zip",
     ],
 )
 
-bazel_dep(name = "cxx.rs", version = "1.0.192")
-bazel_dep(name = "highway", version = "1.3.0")
-archive_override(
-    module_name = "highway",
-    integrity = "sha256-bnAX6HJwqH6hoDZufepeSXd7skWnJJh76qGnjRnF9Y0=",
-    strip_prefix = "highway-224b014b1e6ebd1b9c1e134ebb5fbce899844c79",
-    urls = [
-        "https://github.com/google/highway/archive/224b014b1e6ebd1b9c1e134ebb5fbce899844c79.zip",
-    ],
-)
+# Pinned to 1.0.194; 1.0.195+ requires rules_rust >= 0.71.3.
+bazel_dep(name = "cxx.rs", version = "1.0.194")
+bazel_dep(name = "highway", version = "1.4.0.bcr.1")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.spec(
@@ -66,14 +44,14 @@ crate.spec(
         "thread_rng",
     ],
     package = "rand",
-    version = "0.10.2",
+    version = "0.10.4",
 )
 crate.spec(
     features = [
         "anyhow",
     ],
     package = "googletest",
-    version = "0.14.2",
+    version = "0.14.4",
 )
 crate.spec(
     features = [
@@ -104,7 +82,7 @@ crate.spec(
         "wrap_help",
     ],
     package = "clap",
-    version = "4.5.38",
+    version = "4.6.9",
 )
 crate.spec(
     features = [],
@@ -128,23 +106,23 @@ crate.spec(
 )
 crate.spec(
     package = "rangemap",
-    version = "1.7.1",
+    version = "1.9.0",
 )
-crate.from_specs()
-use_repo(crate, crate_index = "crates")
+crate.from_specs(name = "secagg_crates")
+use_repo(crate, crate_index = "secagg_crates")
 
-bazel_dep(name = "pybind11_bazel", version = "3.0.1")
+bazel_dep(name = "pybind11_bazel", version = "3.0.3")
 
 # Required by the pybind_extension macro from pybind11_bazel
-bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # BCR version is two years behind the latest release.
 bazel_dep(name = "pybind11_abseil", version = "0.0.0")
 archive_override(
     module_name = "pybind11_abseil",
-    integrity = "sha256-stbnMI5Cie1ObYbUQdc1ZQ9E9pfnQPQcvZAB/HIp7fI=",
-    strip_prefix = "pybind11_abseil-ba91614c11c42c7aa6e2e4f96c08721748af5b18",
+    integrity = "sha256-jy6sJ4OsrdzB+r/kh+PNDse6O+PgwOZlVj3xC2LmRwQ=",
+    strip_prefix = "pybind11_abseil-fd485566b92768f0e9c4ea86fee4763d1a2c50ca",
     urls = [
-        "https://github.com/pybind/pybind11_abseil/archive/ba91614c11c42c7aa6e2e4f96c08721748af5b18.zip",
+        "https://github.com/pybind/pybind11_abseil/archive/fd485566b92768f0e9c4ea86fee4763d1a2c50ca.zip",
     ],
 )

@@ -28,7 +28,7 @@ jobs:
   build:
     strategy:
       matrix:
-        bazel-version: [7, 8, 9]
+        bazel-version: [8, 9]
     runs-on:
       labels: ubuntu-24.04-64core
     steps:

@@ -10,3 +10,9 @@ build --http_connector_attempts=3
 # use a hermetic Java 21 runtime instead of the host local_jdk
 build --java_runtime_version=remotejdk_21
 build --tool_java_runtime_version=remotejdk_21
+
+# use Rust-built allocator shims with mangled symbols for Rust 1.87+ when linking Rust into C++
+build --@rules_rust//rust/settings:experimental_use_allocator_libraries_with_mangled_symbols=true
+# prevent rules calling rustc_compile_action without allocator_libraries (e.g., protobuf's
+# rust_proto_library aspect) from falling back to the legacy unmangled C++ allocator shim
+build --@rules_rust//rust/settings:default_allocator_library=@rules_rust//ffi/rs:empty
