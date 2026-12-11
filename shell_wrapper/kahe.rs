@@ -77,9 +77,9 @@ mod ffi {
             params: &KahePublicParametersWrapper,
         ) -> ModuliWrapper;
 
-        pub unsafe fn GetRnsContextFromKaheParams(
-            params: &KahePublicParametersWrapper,
-        ) -> *const RnsContext;
+        // Sound: C++ `ABSL_CHECK`s `params.context != nullptr` before dereferencing;
+        // cxx ties output lifetime to `params`.
+        pub fn GetRnsContext(params: &KahePublicParameters) -> &RnsContext;
 
         pub unsafe fn GenerateSecretKeyWrapper(
             params: &KahePublicParametersWrapper,
@@ -162,15 +162,9 @@ pub fn get_moduli<'a>(params: &'a KahePublicParametersWrapper) -> Moduli<'a> {
     Moduli { moduli, phantom: PhantomData }
 }
 
-/// Returns an RnsContextRef, containing a pointer to the RNS context in the
-/// public parameters.
+/// Returns an `RnsContextRef` borrowing the RNS context in `params`.
 pub fn get_rns_context_ref<'a>(params: &'a KahePublicParametersWrapper) -> RnsContextRef<'a> {
-    // SAFETY: `rns_context` contains a raw pointer to the RNS context in
-    // `params`, but the bindings don't know that, so we add a lifetime annotation
-    // with PhantomData. After that, both `params` and `rns_context` live for at
-    // least `
-    let rns_context = unsafe { ffi::GetRnsContextFromKaheParams(params) };
-    RnsContextRef { rns_context, phantom: PhantomData }
+    RnsContextRef::from_ref(params.ptr.as_ref().map(ffi::GetRnsContext))
 }
 
 /// Generates a BGV secret key.

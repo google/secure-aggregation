@@ -63,11 +63,9 @@ inline uint64_t GetPlaintextModulusFromAheParams(
   return params.rns_context->PlaintextModulus();
 }
 
-// Creates a `const secure_aggregation::RnsContext*` pointing to the RNS
-// context in the public parameters, for polynomial operations.
-inline const secure_aggregation::RnsContext* GetRnsContextFromAheParams(
-    const AhePublicParameters& params) {
-  return params.rns_context.get();
+// Converts a `ConstRnsContext` reference to a `const RnsContext&` for cxx.
+inline const RnsContext& AsRnsContext(const ConstRnsContext& rns_context) {
+  return rns_context;
 }
 
 // Generates a secret key share.

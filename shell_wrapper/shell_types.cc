@@ -195,35 +195,35 @@ FfiStatus AddInPlaceVec(ModuliWrapper moduli, const RnsPolynomialVecWrapper* in,
   return MakeFfiStatus();
 }
 
-FfiStatus WriteRnsPolynomialToBuffer128(
-    const secure_aggregation::RnsContext* rns_context,
-    const RnsPolynomialWrapper* poly, uint64_t buffer_len, uint64_t* buffer) {
-  if (buffer == nullptr || poly == nullptr || rns_context == nullptr) {
+FfiStatus WriteRnsPolynomialToBuffer128(const RnsContext& rns_context,
+                                        const RnsPolynomialWrapper& poly,
+                                        rust::Slice<uint64_t> buffer) {
+  if (poly.ptr == nullptr) {
     return MakeFfiStatus(absl::InvalidArgumentError(
         secure_aggregation::kNullPointerErrorMessage));
   }
-  const uint64_t expected_buffer_len = 2 * poly->ptr->NumCoeffs();
-  if (buffer_len != expected_buffer_len) {
+  const uint64_t expected_buffer_len = 2 * poly.ptr->NumCoeffs();
+  if (buffer.size() != expected_buffer_len) {
     return MakeFfiStatus(absl::InvalidArgumentError(
-        absl::StrCat("Expected `buffer_len` == ", expected_buffer_len,
-                     " (poly->ptr->NumCoeffs() * 2), but got ", buffer_len)));
+        absl::StrCat("Expected `buffer.size()` == ", expected_buffer_len,
+                     " (poly.ptr->NumCoeffs() * 2), but got ", buffer.size())));
   }
 
   // Convert poly to coefficient form if necessary.
-  RnsPolynomialWrapper poly_coefficient_form;
-  if (poly->ptr->IsNttForm()) {
-    poly_coefficient_form.ptr =
-        std::make_unique<secure_aggregation::RnsPolynomial>(*poly->ptr);
-    absl::Status status = poly_coefficient_form.ptr->ConvertToCoeffForm(
-        rns_context->MainPrimeModuli());
+  const RnsPolynomial* poly_ptr = poly.ptr.get();
+  std::unique_ptr<RnsPolynomial> poly_coefficient_form;
+  if (poly_ptr->IsNttForm()) {
+    poly_coefficient_form = std::make_unique<RnsPolynomial>(*poly_ptr);
+    absl::Status status = poly_coefficient_form->ConvertToCoeffForm(
+        rns_context.MainPrimeModuli());
     if (!status.ok()) {
       return MakeFfiStatus(status);
     }
-    poly = &poly_coefficient_form;
+    poly_ptr = poly_coefficient_form.get();
   }
 
   // Compute `modulus_hats` and `modulus_hat_invs`.
-  auto moduli = rns_context->MainPrimeModuli();
+  auto moduli = rns_context.MainPrimeModuli();
   absl::StatusOr<std::vector<rlwe::uint256>> modulus_hats =
       rlwe::RnsModulusComplements<secure_aggregation::ModularInt,
                                   rlwe::uint256>(moduli);
@@ -231,7 +231,7 @@ FfiStatus WriteRnsPolynomialToBuffer128(
     return MakeFfiStatus(modulus_hats.status());
   }
   absl::StatusOr<std::vector<secure_aggregation::ModularInt>> modulus_hat_invs =
-      rns_context->MainPrimeModulusCrtFactors(moduli.size() - 1);
+      rns_context.MainPrimeModulusCrtFactors(moduli.size() - 1);
   if (!modulus_hat_invs.ok()) {
     return MakeFfiStatus(modulus_hat_invs.status());
   }
@@ -239,18 +239,18 @@ FfiStatus WriteRnsPolynomialToBuffer128(
   // Interpolate `poly`.
   absl::StatusOr<std::vector<rlwe::uint256>> interpolated_coeffs =
       rlwe::CrtInterpolation<secure_aggregation::ModularInt, rlwe::uint256>(
-          poly->ptr->Coeffs(), moduli, *modulus_hats, *modulus_hat_invs);
+          poly_ptr->Coeffs(), moduli, *modulus_hats, *modulus_hat_invs);
   if (!interpolated_coeffs.ok()) {
     return MakeFfiStatus(interpolated_coeffs.status());
   }
 
   // Safety check that the number of interpolated coefficients doesn't overflow
   // the buffer. Should always pass as long as CrtInterpolation is correct,
-  // since `buffer_len` is validated above.
-  if (interpolated_coeffs->size() * 2 > buffer_len) {
+  // since `buffer.size()` is validated above.
+  if (interpolated_coeffs->size() * 2 > buffer.size()) {
     return MakeFfiStatus(absl::InternalError(absl::StrCat(
         "2 * interpolated_coeffs->size() (=", interpolated_coeffs->size(),
-        ") > buffer_len (=", buffer_len, ")")));
+        ") > buffer.size() (=", buffer.size(), ")")));
   }
   // Write coefficients to buffer.
   for (int i = 0; i < interpolated_coeffs->size(); ++i) {
