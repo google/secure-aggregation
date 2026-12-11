@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pybind11_bazel//:build_defs.bzl", pytype_pybind_extension = "pybind_extension")
+load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -97,7 +97,7 @@ cc_test(
     ],
 )
 
-pytype_pybind_extension(
+pybind_extension(
     name = "codec_bindings",
     srcs = ["codec_bindings.cc"],
     deps = [
