@@ -326,9 +326,9 @@ TEST(AheTest, TestWriteRnsPolynomialToBuffer128) {
       ToRustSlice(*public_seed), &params_wrapper)));
   auto prng = rlwe::testing::TestingPrng(0);
 
-  const secure_aggregation::RnsContext* rns_context =
-      GetRnsContextFromKaheParams(params_wrapper);
-  ASSERT_EQ(rns_context->MainPrimeModuli(), params_wrapper.ptr->moduli);
+  ASSERT_NE(params_wrapper.ptr, nullptr);
+  const RnsContext& rns_context = GetRnsContext(*params_wrapper.ptr);
+  ASSERT_EQ(rns_context.MainPrimeModuli(), params_wrapper.ptr->moduli);
 
   // A uniformly random polynomial with coefficients in Z_Q with Q = q_1 * q_2
   // is not small w.h.p.
@@ -342,7 +342,7 @@ TEST(AheTest, TestWriteRnsPolynomialToBuffer128) {
   const int num_coeffs = 1 << kLogN;
   std::vector<uint64_t> buffer(2 * num_coeffs);
   SECAGG_ASSERT_OK(UnwrapFfiStatus(WriteRnsPolynomialToBuffer128(
-      rns_context, &poly, buffer.size(), buffer.data())));
+      rns_context, poly, rust::Slice<uint64_t>(buffer.data(), buffer.size()))));
 
   // Recompute A from exported buffer.
   std::vector<std::vector<ModularInt>> coeff_vectors(std::size(kQs));
@@ -354,9 +354,8 @@ TEST(AheTest, TestWriteRnsPolynomialToBuffer128) {
     for (int j = 0; j < std::size(kQs); ++j) {
       SECAGG_ASSERT_OK_AND_ASSIGN(
           auto modular_int,
-          ModularInt::ImportInt(
-              static_cast<uint64_t>(coeff % kQs[j]),
-              rns_context->MainPrimeModuli()[j]->ModParams()));
+          ModularInt::ImportInt(static_cast<uint64_t>(coeff % kQs[j]),
+                                rns_context.MainPrimeModuli()[j]->ModParams()));
       coeff_vectors[j].push_back(std::move(modular_int));
     }
   }
@@ -364,7 +363,7 @@ TEST(AheTest, TestWriteRnsPolynomialToBuffer128) {
       RnsPolynomial reconstructed_poly,
       RnsPolynomial::Create(std::move(coeff_vectors), false));
   SECAGG_ASSERT_OK(
-      reconstructed_poly.ConvertToNttForm(rns_context->MainPrimeModuli()));
+      reconstructed_poly.ConvertToNttForm(rns_context.MainPrimeModuli()));
 
   // Check that reconstructed coefficients are the same
   EXPECT_EQ(reconstructed_poly, *(poly.ptr));
@@ -380,8 +379,8 @@ TEST(AheTest, WriteRnsPolynomialToBuffer128FailsWhenBufferLenIsWrong) {
       ToRustSlice(*public_seed), &params_wrapper)));
   auto prng = rlwe::testing::TestingPrng(0);
 
-  const secure_aggregation::RnsContext* rns_context =
-      GetRnsContextFromKaheParams(params_wrapper);
+  ASSERT_NE(params_wrapper.ptr, nullptr);
+  const RnsContext& rns_context = GetRnsContext(*params_wrapper.ptr);
 
   // A uniformly random polynomial with coefficients in Z_Q with Q = q_1 * q_2
   // is not small w.h.p.
@@ -395,8 +394,23 @@ TEST(AheTest, WriteRnsPolynomialToBuffer128FailsWhenBufferLenIsWrong) {
   std::vector<uint64_t> buffer(2 * num_coeffs);
   EXPECT_THAT(
       UnwrapFfiStatus(WriteRnsPolynomialToBuffer128(
-          rns_context, &poly, buffer.size() - 1, buffer.data())),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("buffer_len")));
+          rns_context, poly,
+          rust::Slice<uint64_t>(buffer.data(), buffer.size() - 1))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("buffer.size()")));
+}
+
+TEST(ShellTypesTest, WriteRnsPolynomialToBuffer128FailsOnNullPoly) {
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      RnsContext rns_context,
+      RnsContext::Create(kRnsContextConfig.log_n, kRnsContextConfig.qs,
+                         /*ps=*/{}, kRnsContextConfig.t));
+  RnsPolynomialWrapper null_poly{nullptr};
+  std::vector<uint64_t> buffer(2 * kNumCoeffs);
+  EXPECT_THAT(
+      UnwrapFfiStatus(WriteRnsPolynomialToBuffer128(
+          rns_context, null_poly,
+          rust::Slice<uint64_t>(buffer.data(), buffer.size()))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-null")));
 }
 
 }  // namespace

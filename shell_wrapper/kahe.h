@@ -21,6 +21,7 @@
 #include <memory>
 #include <vector>
 
+#include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -127,11 +128,12 @@ inline ModuliWrapper CreateModuliWrapperFromKaheParams(
                        .len = params.ptr->moduli.size()};
 }
 
-// Gets an const RnsContext* pointing to the RNS context in the public
-// parameters, for polynomial operations.
-inline const secure_aggregation::RnsContext* GetRnsContextFromKaheParams(
-    const KahePublicParametersWrapper& params) {
-  return params.ptr->context.get();
+// Returns the RNS context in `params` (non-null for parameters created by
+// `CreateKahePublicParameters`; crashes via `ABSL_CHECK` if `params.context` is
+// null).
+inline const RnsContext& GetRnsContext(const KahePublicParameters& params) {
+  ABSL_CHECK(params.context != nullptr);
+  return *params.context;
 }
 
 // Generates a secret key.

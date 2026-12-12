@@ -111,12 +111,11 @@ FfiStatus AddInPlaceVec(ModuliWrapper moduli, const RnsPolynomialVecWrapper* in,
 // the coefficients to a single modulus using CRT interpolation. Writes the
 // resulting coefficient vector to `buffer`, using two consecutive uint64_t
 // words for every coefficient, with the lower half being written first.
-// Returns an error if any pointer arguments are null, if any coefficient
-// exceeds 128 bits, or if `buffer_len` is not equal to
-// `2*poly->ptr->NumCoeffs()`.
-FfiStatus WriteRnsPolynomialToBuffer128(
-    const secure_aggregation::RnsContext* rns_context,
-    const RnsPolynomialWrapper* poly, uint64_t buffer_len, uint64_t* buffer);
+// Returns an error if `poly.ptr` is null, if any coefficient exceeds 128 bits,
+// or if `buffer.size()` is not equal to `2 * poly.ptr->NumCoeffs()`.
+FfiStatus WriteRnsPolynomialToBuffer128(const RnsContext& rns_context,
+                                        const RnsPolynomialWrapper& poly,
+                                        rust::Slice<uint64_t> buffer);
 
 }  // namespace secure_aggregation
 

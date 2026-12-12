@@ -72,8 +72,8 @@ mod ffi {
 
         pub unsafe fn GetPlaintextModulusFromAheParams(params: &AhePublicParameters) -> u64;
 
-        pub unsafe fn GetRnsContextFromAheParams(params: &AhePublicParameters)
-            -> *const RnsContext;
+        // Sound: identity reference return; cxx ties output lifetime to `rns_context`.
+        pub fn AsRnsContext(rns_context: &ConstRnsContext) -> &RnsContext;
 
         pub unsafe fn GenerateSecretKeyShare(
             params: &AhePublicParameters,
@@ -187,15 +187,9 @@ pub fn get_plaintext_modulus(params: &AhePublicParameters) -> u64 {
     unsafe { ffi::GetPlaintextModulusFromAheParams(params) }
 }
 
-/// Returns an RnsContextRef, containing a pointer to the RNS context in the
-/// public parameters.
+/// Returns an `RnsContextRef` borrowing the RNS context in `params`.
 pub fn get_rns_context_ref<'a>(params: &'a AhePublicParameters) -> RnsContextRef<'a> {
-    // SAFETY: `rns_context` contains a raw pointer to the RNS context in
-    // `params`, but the bindings don't know that, so we add a lifetime annotation
-    // with PhantomData. After that, both `params` and `rns_context` live for at
-    // least `'a`.
-    let rns_context = unsafe { ffi::GetRnsContextFromAheParams(params) };
-    RnsContextRef { rns_context: rns_context, phantom: PhantomData }
+    RnsContextRef::from_ref(params.rns_context.as_ref().map(ffi::AsRnsContext))
 }
 
 /// Generates a secret key share.

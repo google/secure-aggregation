@@ -14,11 +14,15 @@
 
 use googletest::{
     expect_that, fail, gtest,
-    matchers::{container_eq, eq, gt},
+    matchers::{container_eq, eq, err, gt},
     verify_that, Result,
 };
-use kahe::{create_public_parameters, decrypt, encrypt, generate_secret_key, PackedVectorConfig};
+use kahe::{
+    create_public_parameters, decrypt, encrypt, generate_secret_key, get_rns_context_ref,
+    KahePublicParametersWrapper, PackedVectorConfig,
+};
 use rand::RngExt;
+use shell_types::write_rns_polynomial_to_buffer_128;
 use status::StatusErrorCode;
 use status_matchers_rs::status_is;
 use std::collections::{BTreeMap, HashMap};
@@ -225,5 +229,26 @@ fn encrypt_decrypt_two_vectors() -> Result<()> {
     expect_that!(output_values0, container_eq(input_values0));
     expect_that!(output_values1.len(), eq(num_input_values[1]));
     expect_that!(output_values1, container_eq(input_values1));
+    Ok(())
+}
+
+#[gtest]
+fn get_rns_context_ref_exports_polynomial_and_rejects_null_params() -> Result<()> {
+    let public_seed = single_thread_hkdf::generate_seed()?;
+    let params = create_public_parameters(LOG_N, LOG_T, &QS, 1, &public_seed)?;
+    let seed = single_thread_hkdf::generate_seed()?;
+    let mut prng = single_thread_hkdf::create(&seed)?;
+    let secret_key = generate_secret_key(&params, &mut prng)?;
+
+    let rns_context = get_rns_context_ref(&params);
+    let mut buf = vec![0u64; 1 << (LOG_N + 1)];
+    write_rns_polynomial_to_buffer_128(&rns_context, &secret_key, &mut buf)?;
+
+    let null_params = KahePublicParametersWrapper { ptr: cxx::UniquePtr::null() };
+    let null_context = get_rns_context_ref(&null_params);
+    expect_that!(
+        write_rns_polynomial_to_buffer_128(&null_context, &secret_key, &mut buf),
+        err(status_is(StatusErrorCode::INVALID_ARGUMENT))
+    );
     Ok(())
 }

@@ -76,11 +76,11 @@ pub mod ffi {
             out: *mut RnsPolynomialVecWrapper,
         ) -> FfiStatus;
 
-        pub unsafe fn WriteRnsPolynomialToBuffer128(
-            rns_context: *const RnsContext,
-            poly: *const RnsPolynomialWrapper,
-            buffer_len: u64,
-            buffer: *mut u64,
+        // Sound: C++ validates `poly.ptr != nullptr` and `buffer.size()` before dereferencing.
+        pub fn WriteRnsPolynomialToBuffer128(
+            rns_context: &RnsContext,
+            poly: &RnsPolynomialWrapper,
+            buffer: &mut [u64],
         ) -> FfiStatus;
 
         pub unsafe fn CloneRnsPolynomialWrapper(
@@ -149,13 +149,17 @@ pub struct Moduli<'a> {
     pub phantom: PhantomData<&'a ()>,
 }
 
-/// Represents a borrowed reference to an RnsContext. Used for polynomial
-/// operations. The bindings don't know that RnsContext actually has a
-/// lifetime, so we add it manually with PhantomData.
+/// Represents a borrowed reference to an `RnsContext`. Used for polynomial
+/// operations.
 pub struct RnsContextRef<'a> {
-    pub rns_context: *const ffi::RnsContext, /* Only valid for the lifetime of the Ahe or Kahe
-                                              * parameters. */
-    pub phantom: PhantomData<&'a ()>,
+    rns_context: Option<&'a ffi::RnsContext>,
+}
+
+impl<'a> RnsContextRef<'a> {
+    /// Creates an `RnsContextRef` from an optional borrowed `RnsContext`.
+    pub fn from_ref(rns_context: Option<&'a ffi::RnsContext>) -> Self {
+        Self { rns_context }
+    }
 }
 
 ///  Converts slices into C++-safe pointer and length pairs.
@@ -255,23 +259,24 @@ pub fn add_in_place_vec(
     })
 }
 
-/// Converts the given RnsPolynomial `poly` to coefficient form, interpolating
-/// the coefficients to a single modulus using CRT interpolation. Writes the
-/// resulting coefficient vector to `buffer`, using two consecutive uint64_t
-/// words for every coefficient, with the lower half being written first.
-/// Returns an error if any pointer arguments are null, if any coefficient
-/// exceeds 128 bits, or if the buffer length is not equal to
-/// `2*poly->ptr->NumCoeffs()`.
+/// Converts `in_polynomial` to coefficient form, interpolating the coefficients
+/// to a single modulus using CRT interpolation. Writes the resulting
+/// coefficient vector to `output_buffer`, using two consecutive `u64` words for
+/// every coefficient, with the lower half being written first. Returns an error
+/// if `rns_context` is empty, if `in_polynomial` is null, if any coefficient
+/// exceeds 128 bits, or if `output_buffer.len()` is not twice the polynomial's
+/// coefficient count.
 pub fn write_rns_polynomial_to_buffer_128(
     rns_context: &RnsContextRef,
     in_polynomial: &RnsPolynomial,
     output_buffer: &mut [u64],
 ) -> status::Status {
-    let (out_ptr, out_len) = to_cpp_pointer_len_pair_mut(output_buffer);
-    // SAFETY: No lifetime constraints. The number of elements written is checked
-    // inside the C++ function.
-    rust_status_from_cpp(unsafe {
-        ffi::WriteRnsPolynomialToBuffer128(rns_context.rns_context, in_polynomial, out_len, out_ptr)
-    })?;
-    Ok(())
+    let rns_context = rns_context
+        .rns_context
+        .ok_or_else(|| status::invalid_argument("`rns_context` must be non-null."))?;
+    rust_status_from_cpp(ffi::WriteRnsPolynomialToBuffer128(
+        rns_context,
+        in_polynomial,
+        output_buffer,
+    ))
 }

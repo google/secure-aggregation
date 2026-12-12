@@ -835,5 +835,17 @@ TEST(KaheTest, AddInPlacePolynomial) {
   }
 }
 
+TEST(KaheDeathTest, GetRnsContextDiesOnNullContext) {
+  constexpr int num_public_polynomials = 1;
+  SECAGG_ASSERT_OK_AND_ASSIGN(std::string public_seed, Prng::GenerateSeed());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      KahePublicParameters params,
+      CreateKahePublicParameters(kRnsContextConfig, kLogT,
+                                 num_public_polynomials, public_seed));
+  params.context.reset();
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(GetRnsContext(params)),
+                            "params.context != nullptr");
+}
+
 }  // namespace
 }  // namespace secure_aggregation
