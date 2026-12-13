@@ -22,11 +22,12 @@ use messages::{
 use messages_rust_proto::DecryptorState as DecryptorStateProto;
 use prng_traits::SecurePrng;
 use proto_serialization_traits::{FromProto, ToProto};
-use protobuf::AsView;
-use shell_ciphertexts_rust_proto::ShellAheSecretKeyShare;
+use protobuf::{prelude::*, AsView};
+use shell_ciphertexts_rust_proto::{ShellAhePublicKeyShare, ShellAheSecretKeyShare};
 use shell_kahe::ShellKahe;
 use status::StatusError;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use vahe_traits::{HasVahe, KeyGenVerify, VaheBase, VerifiableKeyGen};
 
@@ -161,18 +162,35 @@ where
     pub fn verify_and_aggregate_key_contributions(
         &self,
         request: VerifyKeyContributionsRequest<Vahe>,
-    ) -> Result<DecryptorPublicKey<Vahe>, StatusError> {
+    ) -> Result<DecryptorPublicKey<Vahe>, StatusError>
+    where
+        for<'a> Vahe::PublicKeyShare: ToProto<&'a Vahe, Proto = ShellAhePublicKeyShare>,
+    {
         if request.key_contributions.is_empty() {
             return Err(status::invalid_argument("key_contributions list is empty"));
         }
 
-        // Verify all proofs.
+        // Verify all proofs and ensure each public key share is in canonical NTT form and unique.
+        let mut seen_shares: HashSet<Vec<u8>> =
+            HashSet::with_capacity(request.key_contributions.len());
         for key_contribution in &request.key_contributions {
             let proof = key_contribution.proof.as_ref().ok_or_else(|| {
                 status::invalid_argument(
                     "Missing key generation proof in VerifyKeyContributionsRequest",
                 )
             })?;
+            let share_proto = key_contribution.public_key_share.to_proto(&*self.vahe)?;
+            if !share_proto.poly().is_ntt() {
+                return Err(status::invalid_argument("public_key_share must be in NTT form"));
+            }
+            let share_bytes = share_proto.serialize().map_err(|e| {
+                status::internal(&format!("Failed to serialize public_key_share: {e}"))
+            })?;
+            if !seen_shares.insert(share_bytes) {
+                return Err(status::invalid_argument(
+                    "Duplicate public_key_share in VerifyKeyContributionsRequest",
+                ));
+            }
             self.vahe.verify_key_gen(proof, &key_contribution.public_key_share)?;
         }
 
@@ -359,6 +377,151 @@ mod tests {
             VerifyKeyContributionsRequest { key_contributions: vec![], aggregation_config: None };
         let result = decryptor.verify_and_aggregate_key_contributions(request);
         verify_true!(result.is_err())?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn verify_and_aggregate_key_contributions_rejects_duplicate_share() -> googletest::Result<()> {
+        use messages::{KeyContribution, VerifyKeyContributionsRequest};
+        use status::StatusErrorCode;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let decryptor = Decryptor::new_with_randomly_generated_seed(vahe)?;
+        let mut state = DecryptorState::default();
+        let contribution = decryptor.create_setup_contribution(&mut state)?;
+
+        let duplicate = KeyContribution {
+            public_key_share: contribution.key_contribution.public_key_share.clone(),
+            proof: contribution.key_contribution.proof.clone(),
+        };
+        let request = VerifyKeyContributionsRequest {
+            key_contributions: vec![contribution.key_contribution, duplicate],
+            aggregation_config: None,
+        };
+        let result = decryptor.verify_and_aggregate_key_contributions(request);
+        verify_true!(matches!(
+            result.map_err(|e| e.code()),
+            Err(StatusErrorCode::INVALID_ARGUMENT)
+        ))?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn verify_and_aggregate_key_contributions_rejects_duplicate_among_distinct_shares(
+    ) -> googletest::Result<()> {
+        use messages::{KeyContribution, VerifyKeyContributionsRequest};
+        use status::StatusErrorCode;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let decryptor1 = Decryptor::new_with_randomly_generated_seed(vahe.clone())?;
+        let decryptor2 = Decryptor::new_with_randomly_generated_seed(vahe)?;
+
+        let mut state1 = DecryptorState::default();
+        let mut state2 = DecryptorState::default();
+        let contribution1 = decryptor1.create_setup_contribution(&mut state1)?;
+        let contribution2 = decryptor2.create_setup_contribution(&mut state2)?;
+
+        let duplicate1 = KeyContribution {
+            public_key_share: contribution1.key_contribution.public_key_share.clone(),
+            proof: contribution1.key_contribution.proof.clone(),
+        };
+        let request = VerifyKeyContributionsRequest {
+            key_contributions: vec![
+                contribution1.key_contribution,
+                contribution2.key_contribution,
+                duplicate1,
+            ],
+            aggregation_config: None,
+        };
+        let result = decryptor1.verify_and_aggregate_key_contributions(request);
+        verify_true!(matches!(
+            result.map_err(|e| e.code()),
+            Err(StatusErrorCode::INVALID_ARGUMENT)
+        ))?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn verify_and_aggregate_key_contributions_rejects_non_ntt_share() -> googletest::Result<()> {
+        use messages::{KeyContribution, VerifyKeyContributionsRequest};
+        use status::StatusErrorCode;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let decryptor = Decryptor::new_with_randomly_generated_seed(vahe.clone())?;
+        let mut state = DecryptorState::default();
+        let contribution = decryptor.create_setup_contribution(&mut state)?;
+
+        let mut share_proto =
+            contribution.key_contribution.public_key_share.to_proto(vahe.as_ref())?;
+        share_proto.poly_mut().set_is_ntt(false);
+        let non_ntt_share =
+            <ShellVahe as AheBase>::PublicKeyShare::from_proto(share_proto, vahe.as_ref())?;
+
+        let request = VerifyKeyContributionsRequest {
+            key_contributions: vec![KeyContribution {
+                public_key_share: non_ntt_share,
+                proof: contribution.key_contribution.proof,
+            }],
+            aggregation_config: None,
+        };
+        let result = decryptor.verify_and_aggregate_key_contributions(request);
+        verify_true!(matches!(
+            result.map_err(|e| e.code()),
+            Err(StatusErrorCode::INVALID_ARGUMENT)
+        ))?;
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn verify_and_aggregate_key_contributions_distinct_shares_decrypt() -> googletest::Result<()> {
+        use messages::{
+            PartialDecryptionRequest, PartialDecryptionResponse, VerifyKeyContributionsRequest,
+        };
+        use prng_traits::SecurePrng;
+        use shell_kahe::ShellKahe;
+        use single_thread_hkdf::SingleThreadHkdfPrng;
+        use vahe_traits::{Recover, VerifiableEncrypt};
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let decryptor1 = Decryptor::new_with_randomly_generated_seed(vahe.clone())?;
+        let decryptor2 = Decryptor::new_with_randomly_generated_seed(vahe.clone())?;
+
+        let mut state1 = DecryptorState::default();
+        let mut state2 = DecryptorState::default();
+        let contribution1 = decryptor1.create_setup_contribution(&mut state1)?;
+        let contribution2 = decryptor2.create_setup_contribution(&mut state2)?;
+
+        let request = VerifyKeyContributionsRequest {
+            key_contributions: vec![contribution1.key_contribution, contribution2.key_contribution],
+            aggregation_config: None,
+        };
+        let public_key = decryptor1.verify_and_aggregate_key_contributions(request)?;
+
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let plaintext = vec![42i64, 7, 13, 99, 1, 2, 3, 4];
+        let nonce = b"0123456789ABCDEF";
+        let (ciphertext, _proof) =
+            vahe.verifiable_encrypt(&plaintext, &public_key, nonce, &mut prng)?;
+        let partial_dec_ciphertext = vahe.get_partial_dec_ciphertext(&ciphertext)?;
+
+        let pd_request =
+            PartialDecryptionRequest { partial_dec_ciphertext, aggregation_config: None };
+        let pd1: PartialDecryptionResponse<ShellKahe, ShellVahe> =
+            decryptor1.handle_partial_decryption_request(pd_request.clone(), None, &mut state1)?;
+        let pd2: PartialDecryptionResponse<ShellKahe, ShellVahe> =
+            decryptor2.handle_partial_decryption_request(pd_request, None, &mut state2)?;
+
+        let mut pd_sum = pd1.partial_decryption;
+        vahe.add_partial_decryptions_in_place(&pd2.partial_decryption, &mut pd_sum)?;
+
+        let recover_ciphertext = vahe.get_recover_ciphertext(&ciphertext)?;
+        let recovered = vahe.recover(&pd_sum, &recover_ciphertext, Some(plaintext.len()))?;
+        verify_true!(recovered == plaintext)?;
 
         Ok(())
     }

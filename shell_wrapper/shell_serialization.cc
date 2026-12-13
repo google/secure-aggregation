@@ -14,6 +14,7 @@
 
 #include "shell_wrapper/shell_serialization.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -70,6 +71,17 @@ FfiStatus DeserializeRnsPolynomialFromBytes(
                                          {moduli.moduli, moduli.len});
   if (!poly.ok()) {
     return MakeFfiStatus(poly.status());
+  }
+  const auto& coeff_vectors = poly->Coeffs();
+  for (size_t i = 0; i < coeff_vectors.size(); ++i) {
+    const auto modulus = moduli.moduli[i]->Modulus();
+    for (const auto& coeff : coeff_vectors[i]) {
+      if (coeff.GetMontgomeryRepresentation() >= modulus) {
+        return MakeFfiStatus(absl::InvalidArgumentError(
+            "Deserialized RNS polynomial coefficient must be smaller than "
+            "modulus."));
+      }
+    }
   }
   out->ptr = std::make_unique<RnsPolynomial>(std::move(poly.value()));
   return MakeFfiStatus();

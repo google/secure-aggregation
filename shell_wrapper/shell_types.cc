@@ -166,6 +166,10 @@ FfiStatus AddInPlace(ModuliWrapper moduli, const RnsPolynomialWrapper* in,
     return MakeFfiStatus(absl::InvalidArgumentError(
         secure_aggregation::kNullPointerErrorMessage));
   }
+  if (in->ptr->IsNttForm() != out->ptr->IsNttForm()) {
+    return MakeFfiStatus(absl::InvalidArgumentError(
+        "`in` and `out` must have the same NTT form."));
+  }
   if (absl::Status status =
           out->ptr->AddInPlace(*in->ptr, {moduli.moduli, moduli.len});
       !status.ok()) {
@@ -184,6 +188,12 @@ FfiStatus AddInPlaceVec(ModuliWrapper moduli, const RnsPolynomialVecWrapper* in,
   if (in->ptr->size() != out->ptr->size()) {
     return MakeFfiStatus(
         absl::InvalidArgumentError("`in` and `out` must have the same size."));
+  }
+  for (int i = 0; i < in->ptr->size(); ++i) {
+    if (in->ptr->at(i).IsNttForm() != out->ptr->at(i).IsNttForm()) {
+      return MakeFfiStatus(absl::InvalidArgumentError(
+          "`in` and `out` must have the same NTT form."));
+    }
   }
   for (int i = 0; i < in->ptr->size(); ++i) {
     absl::Status status =
