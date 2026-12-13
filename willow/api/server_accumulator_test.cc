@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "willow/api/client.h"
 #include "willow/input_encoding/codec.h"
+#include "willow/proto/shell/ciphertexts.pb.h"
 #include "willow/proto/willow/aggregation_config.pb.h"
 #include "willow/proto/willow/messages.pb.h"
 #include "willow/proto/willow/server_accumulator.pb.h"
@@ -255,6 +256,130 @@ TEST_F(ServerAccumulatorTest, ProcessClientMessagesIgnoresInvalidMessage) {
   EXPECT_EQ(state.processed_nonce_ranges_size(), state.verifier_states_size());
   EXPECT_EQ(state.processed_nonce_ranges(0).start(), "nonce1");
   EXPECT_EQ(state.processed_nonce_ranges(0).end(), "nonce3");
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesIgnoresMalformedKaheCiphertext) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage honest_message,
+      GenerateClientContribution(config_, encoded_data, public_key_,
+                                 PrefixedNonce("nonce2")));
+
+  // Construct a message with an unparseable KAHE polynomial before the honest
+  // message to ensure a single malformed proto does not abort the batch.
+  ClientMessage malformed_message;
+  malformed_message.set_nonce(PrefixedNonce("nonce1"));
+  malformed_message.mutable_kahe_ciphertext()->add_poly();
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = malformed_message;
+  *messages.add_client_messages() = honest_message;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+  EXPECT_EQ(result, encoded_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesIgnoresMalformedAheCiphertext) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage honest_message,
+      GenerateClientContribution(config_, encoded_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+
+  ClientMessage malformed_message;
+  malformed_message.set_nonce(PrefixedNonce("nonce2"));
+  malformed_message.mutable_ahe_ciphertext()->mutable_component_a()->add_poly();
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = honest_message;
+  *messages.add_client_messages() = malformed_message;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+  EXPECT_EQ(result, encoded_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesAllMalformedBatchMergesWithValidRange) {
+  ClientMessage malformed_message;
+  malformed_message.set_nonce(PrefixedNonce("nonce1"));
+  malformed_message.mutable_kahe_ciphertext()->add_poly();
+
+  ClientMessageRange malformed_range;
+  *malformed_range.add_client_messages() = malformed_message;
+  malformed_range.mutable_nonce_range()->set_start("nonce1");
+  malformed_range.mutable_nonce_range()->set_end("nonce2");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(malformed_range));
+
+  willow::EncodedData encoded_data = {
+      {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage honest_message,
+      GenerateClientContribution(config_, encoded_data, public_key_,
+                                 PrefixedNonce("nonce2")));
+  ClientMessageRange valid_range;
+  *valid_range.add_client_messages() = honest_message;
+  valid_range.mutable_nonce_range()->set_start("nonce2");
+  valid_range.mutable_nonce_range()->set_end("nonce3");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(valid_range));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(std::string serialized_state,
+                              accumulator_->ToSerializedState());
+  ServerAccumulatorState state;
+  ASSERT_TRUE(state.ParseFromString(serialized_state));
+  ASSERT_EQ(state.processed_nonce_ranges_size(), 1);
+  EXPECT_EQ(state.processed_nonce_ranges(0).start(), "nonce1");
+  EXPECT_EQ(state.processed_nonce_ranges(0).end(), "nonce3");
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+  EXPECT_EQ(result, encoded_data);
 }
 
 TEST_F(ServerAccumulatorTest, ProcessClientMessagesMergesAdjacentRanges) {

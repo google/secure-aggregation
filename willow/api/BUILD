@@ -86,6 +86,7 @@ cc_test(
         "@abseil-cpp//absl/status:statusor",
         "//ffi_utils:status_matchers",
         "//willow/input_encoding:codec",
+        "//willow/proto/shell:shell_ciphertexts_cc_proto",
         "//willow/proto/willow:aggregation_config_cc_proto",
         "//willow/proto/willow:messages_cc_proto",
         "//willow/proto/willow:server_accumulator_cc_proto",
