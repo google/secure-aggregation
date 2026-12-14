@@ -466,6 +466,29 @@ fn append_scalar_slice(transcript: &mut impl Transcript, label: &'static [u8], s
     transcript.append_message(label, &bytes);
 }
 
+fn append_u128_slice(transcript: &mut impl Transcript, label: &'static [u8], values: &[u128]) {
+    let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<u128>());
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    transcript.append_message(label, &bytes);
+}
+
+fn append_statement(
+    transcript: &mut impl Transcript,
+    statement: &RlweRelationProofStatement,
+    a: &[u128],
+    c: &[u128],
+) {
+    transcript.append_message(b"statement_n", &(statement.n as u64).to_le_bytes());
+    transcript.append_message(b"statement_q", &statement.q.to_le_bytes());
+    transcript.append_message(b"statement_bound_e", &statement.bound_e.to_le_bytes());
+    transcript.append_message(b"statement_bound_r", &statement.bound_r.to_le_bytes());
+    transcript.append_message(b"statement_flip_a", &[u8::from(statement.flip_a)]);
+    append_u128_slice(transcript, b"statement_a", a);
+    append_u128_slice(transcript, b"statement_c", c);
+}
+
 // Return the inner product that needs to be checked for the range proof, the commitment to y that
 // the verifier will need to verify it and the blinding information required for the proof.
 //
@@ -667,6 +690,7 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         let r = unpack_rns_polynomial(context, &witness.r, n)?;
         let e = unpack_rns_polynomial(context, &witness.e, n)?;
         let v = unpack_rns_polynomial(context, &witness.v, n)?;
+        append_statement(transcript, statement, &a, &c);
         if statement.flip_a {
             for i in 0..n {
                 if a[i] != 0 {
@@ -930,6 +954,7 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
         // Unpack polynomials.
         let mut a = unpack_rns_polynomial(context, &statement.a, n)?;
         let c = unpack_rns_polynomial(context, &statement.c, n)?;
+        append_statement(transcript, statement, &a, &c);
         if statement.flip_a {
             for i in 0..n {
                 if a[i] != 0 {
@@ -1051,7 +1076,7 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
 mod tests {
     use super::*;
     use ahe::{create_public_parameters, get_moduli, get_rns_context_ref};
-    use googletest::verify_eq;
+    use googletest::{gtest, verify_eq, verify_lt, verify_ne, verify_true};
     use merlin::Transcript as MerlinTranscript;
     use sha3::Sha3_512;
     use shell_types::read_small_rns_polynomial_from_buffer;
@@ -2070,6 +2095,168 @@ mod tests {
             assert_ne!(tx.challenge_outputs(b"phi"), verifier_tx.challenge_outputs(b"phi"));
         }
 
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_statement_absorbed_before_comm_rev_and_rho() -> googletest::Result<()> {
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let q = 1000_000_009;
+        let moduli = get_moduli(&ahe_parameters);
+
+        let a_buffer = [1, 2, 3, 4];
+        let r_buffer = [1, 0, 1, -1];
+        let e_buffer = [5, -9, 1, 12];
+        let c_buffer = [5, -8, 9, 17];
+        let v_buffer = [-1, -1, 4, 0];
+
+        let a = read_small_rns_polynomial_from_buffer(&a_buffer, n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&c_buffer, n as u64, &moduli)?;
+        let r = read_small_rns_polynomial_from_buffer(&r_buffer, n as u64, &moduli)?;
+        let e = read_small_rns_polynomial_from_buffer(&e_buffer, n as u64, &moduli)?;
+        let v = read_small_rns_polynomial_from_buffer(&v_buffer, n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            q,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let witness = RlweRelationProofWitness { r: &r, e: &e, v: &v };
+        let transcript_initializer = b"Rlwe Statement Binding Test";
+
+        let prover = RlweRelationProverVerifier::new(b"42", statement.n);
+        let mut prover_tx = RecordingTranscript::new(transcript_initializer);
+        let proof = prover.prove(&statement, &witness, &mut prover_tx)?;
+
+        let verifier = RlweRelationProverVerifier::new(b"42", statement.n);
+        let mut verifier_tx = RecordingTranscript::new(transcript_initializer);
+        verifier.verify(&statement, &proof, &mut verifier_tx)?;
+
+        verify_eq!(prover_tx.events, verifier_tx.events)?;
+
+        let expected_n_bytes = (n as u64).to_le_bytes();
+        let expected_q_bytes = q.to_le_bytes();
+        let expected_bound_e_bytes = statement.bound_e.to_le_bytes();
+        let expected_bound_r_bytes = statement.bound_r.to_le_bytes();
+        let expected_flip_a_bytes = [u8::from(statement.flip_a)];
+        let expected_a_bytes: Vec<u8> = unpack_rns_polynomial(&statement.context, &a, n)?
+            .into_iter()
+            .flat_map(u128::to_le_bytes)
+            .collect();
+        let expected_c_bytes: Vec<u8> = unpack_rns_polynomial(&statement.context, &c, n)?
+            .into_iter()
+            .flat_map(u128::to_le_bytes)
+            .collect();
+        let expected_fields: [(&[u8], &[u8]); 7] = [
+            (b"statement_n", &expected_n_bytes),
+            (b"statement_q", &expected_q_bytes),
+            (b"statement_bound_e", &expected_bound_e_bytes),
+            (b"statement_bound_r", &expected_bound_r_bytes),
+            (b"statement_flip_a", &expected_flip_a_bytes),
+            (b"statement_a", expected_a_bytes.as_slice()),
+            (b"statement_c", expected_c_bytes.as_slice()),
+        ];
+
+        for tx in [&prover_tx, &verifier_tx] {
+            let idx_comm_rev = tx
+                .first_index_of(false, b"witness commitment")
+                .expect("witness commitment must be absorbed into transcript");
+            let idx_rho = tx.first_index_of(true, b"rho").expect("rho challenge must be squeezed");
+            verify_lt!(idx_comm_rev, idx_rho)?;
+            for (label, expected_bytes) in expected_fields {
+                let idx_field = tx
+                    .first_index_of(false, label)
+                    .expect("statement field must be absorbed into transcript");
+                verify_lt!(idx_field, idx_comm_rev)?;
+                verify_eq!(tx.append_payload(label), Some(expected_bytes))?;
+            }
+        }
+        verify_eq!(prover_tx.challenge_outputs(b"rho"), verifier_tx.challenge_outputs(b"rho"))?;
+
+        // Mutating any statement field must change the derived rho challenges and fail
+        // verification.
+        let a_mutated = read_small_rns_polynomial_from_buffer(&[2, 2, 3, 4], n as u64, &moduli)?;
+        let c_mutated = read_small_rns_polynomial_from_buffer(&[6, -8, 9, 17], n as u64, &moduli)?;
+        let mutated_statements = [
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a_mutated,
+                flip_a: false,
+                c: &c,
+                q,
+                bound_e: 16,
+                bound_r: 1,
+            },
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a,
+                flip_a: true,
+                c: &c,
+                q,
+                bound_e: 16,
+                bound_r: 1,
+            },
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a,
+                flip_a: false,
+                c: &c_mutated,
+                q,
+                bound_e: 16,
+                bound_r: 1,
+            },
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a,
+                flip_a: false,
+                c: &c,
+                q: q + 2,
+                bound_e: 16,
+                bound_r: 1,
+            },
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a,
+                flip_a: false,
+                c: &c,
+                q,
+                bound_e: 17,
+                bound_r: 1,
+            },
+            RlweRelationProofStatement {
+                n,
+                context: get_rns_context_ref(&ahe_parameters),
+                a: &a,
+                flip_a: false,
+                c: &c,
+                q,
+                bound_e: 16,
+                bound_r: 2,
+            },
+        ];
+        for mutated_statement in &mutated_statements {
+            let mut mutated_tx = RecordingTranscript::new(transcript_initializer);
+            let mutated_result = verifier.verify(mutated_statement, &proof, &mut mutated_tx);
+            verify_true!(mutated_result.is_err())?;
+            verify_ne!(
+                mutated_tx.challenge_outputs(b"rho"),
+                verifier_tx.challenge_outputs(b"rho")
+            )?;
+        }
         Ok(())
     }
 }
