@@ -20,7 +20,9 @@ use default_accumulator::{CiphertextAccumulatorState, DefaultCiphertextAccumulat
 use default_verifier::{DefaultVerifier, VerifierState};
 use kahe_traits::KaheBase;
 use messages::{ClientMessage, FinalizedPartialDecryption, PartialDecryptionResponse};
-use messages_rust_proto::PartialDecryptionResponse as PartialDecryptionResponseProto;
+use messages_rust_proto::{
+    PartialDecryptionResponse as PartialDecryptionResponseProto, ServerState as ServerStateProto,
+};
 use proto_serialization_traits::{FromProto, ToProto};
 use protobuf::prelude::*;
 use protobuf::AsView;
@@ -132,11 +134,54 @@ pub struct ServerAccumulator {
     ranges_processed: RangeSet<Vec<u8>>,
     // The aggregation config used to create this accumulator.
     aggregation_config: AggregationConfig,
+    // Expected number of polynomials in each client's KAHE ciphertext.
+    expected_kahe_num_polynomials: usize,
+    // Expected number of polynomials in each component of a client's AHE ciphertext.
+    expected_ahe_num_polynomials: usize,
+}
+
+fn expected_num_polynomials(
+    kahe_config: &shell_kahe::ShellKaheConfig,
+    vahe_config: &<ShellVahe as AheBase>::Config,
+) -> (usize, usize) {
+    let expected_kahe_num_polynomials = kahe_config.num_public_polynomials;
+    let expected_ahe_num_polynomials =
+        (1usize << kahe_config.log_n).div_ceil(1usize << vahe_config.log_n);
+    (expected_kahe_num_polynomials, expected_ahe_num_polynomials)
+}
+
+fn validate_server_state_proto(
+    proto: impl AsView<Proxied = ServerStateProto>,
+    expected_kahe_num_polynomials: usize,
+    expected_ahe_num_polynomials: usize,
+) -> Result<(), StatusError> {
+    let proto = proto.as_view();
+    if proto.has_client_sum_kahe()
+        && proto.client_sum_kahe().poly().len() != expected_kahe_num_polynomials
+    {
+        return Err(status::invalid_argument(&format!(
+            "Invalid client_sum_kahe length: got {}, expected {}",
+            proto.client_sum_kahe().poly().len(),
+            expected_kahe_num_polynomials,
+        )));
+    }
+    if proto.has_client_sum_ahe_recover()
+        && proto.client_sum_ahe_recover().poly().len() != expected_ahe_num_polynomials
+    {
+        return Err(status::invalid_argument(&format!(
+            "Invalid client_sum_ahe_recover length: got {}, expected {}",
+            proto.client_sum_ahe_recover().poly().len(),
+            expected_ahe_num_polynomials,
+        )));
+    }
+    Ok(())
 }
 
 impl ServerAccumulator {
     fn new(aggregation_config: AggregationConfig) -> Result<Self, StatusError> {
         let (kahe_config, vahe_config) = create_shell_configs(&aggregation_config)?;
+        let (expected_kahe_num_polynomials, expected_ahe_num_polynomials) =
+            expected_num_polynomials(&kahe_config, &vahe_config);
         let context_bytes = &aggregation_config.key_id;
         let kahe = Rc::new(ShellKahe::new(kahe_config, &context_bytes)?);
         let vahe = Rc::new(ShellVahe::new(vahe_config, &context_bytes)?);
@@ -150,6 +195,8 @@ impl ServerAccumulator {
             verifier_states: Default::default(),
             ranges_processed: Default::default(),
             aggregation_config: aggregation_config,
+            expected_kahe_num_polynomials,
+            expected_ahe_num_polynomials,
         })
     }
 
@@ -183,6 +230,27 @@ impl ServerAccumulator {
         verifier_state: &mut VerifierState<ShellVahe>,
         client_message: ClientMessage<ShellKahe, ShellVahe>,
     ) -> Result<(), StatusError> {
+        if client_message.ahe_ciphertext.component_a.0.len() != self.expected_ahe_num_polynomials {
+            return Err(status::invalid_argument(&format!(
+                "Invalid AHE ciphertext component_a length: got {}, expected {}",
+                client_message.ahe_ciphertext.component_a.0.len(),
+                self.expected_ahe_num_polynomials,
+            )));
+        }
+        if client_message.ahe_ciphertext.component_b.0.len() != self.expected_ahe_num_polynomials {
+            return Err(status::invalid_argument(&format!(
+                "Invalid AHE ciphertext component_b length: got {}, expected {}",
+                client_message.ahe_ciphertext.component_b.0.len(),
+                self.expected_ahe_num_polynomials,
+            )));
+        }
+        if client_message.kahe_ciphertext.0.len() != self.expected_kahe_num_polynomials {
+            return Err(status::invalid_argument(&format!(
+                "Invalid KAHE ciphertext length: got {}, expected {}",
+                client_message.kahe_ciphertext.0.len(),
+                self.expected_kahe_num_polynomials,
+            )));
+        }
         let (ciphertext_contribution, decryption_request_contribution) =
             self.accumulator.split_client_message(client_message)?;
         self.verifier.verify_and_include(decryption_request_contribution, verifier_state)?;
@@ -471,6 +539,11 @@ impl FromProto for ServerAccumulator {
         let proto = proto.as_view();
         let aggregation_config = AggregationConfig::from_proto(proto.aggregation_config(), ())?;
         let mut result = Self::new(aggregation_config)?;
+        validate_server_state_proto(
+            proto.server_state(),
+            result.expected_kahe_num_polynomials,
+            result.expected_ahe_num_polynomials,
+        )?;
         result.accumulator_state =
             CiphertextAccumulatorState::from_proto(proto.server_state(), &result.accumulator)?;
         if proto.processed_nonce_ranges().len() != proto.verifier_states().len() {
@@ -483,6 +556,16 @@ impl FromProto for ServerAccumulator {
         for (verifier_state_proto, nonce_range_proto) in
             std::iter::zip(proto.verifier_states().iter(), proto.processed_nonce_ranges().iter())
         {
+            if verifier_state_proto.has_partial_dec_ciphertext_sum()
+                && verifier_state_proto.partial_dec_ciphertext_sum().poly().len()
+                    != result.expected_ahe_num_polynomials
+            {
+                return Err(status::invalid_argument(&format!(
+                    "Invalid VerifierState partial_dec_ciphertext_sum length: got {}, expected {}",
+                    verifier_state_proto.partial_dec_ciphertext_sum().poly().len(),
+                    result.expected_ahe_num_polynomials,
+                )));
+            }
             let range = nonce_range_from_proto(nonce_range_proto)?;
             result.ranges_processed.insert(range);
             let verifier_state = VerifierState::from_proto(verifier_state_proto, &result.verifier)?;
@@ -611,6 +694,13 @@ impl FinalResultDecryptor {
         // Build accumulator that holds the necessary KAHE and AHE contexts, and recover accumulator state.
         let aggregation_config = AggregationConfig::from_proto(aggregation_config_proto, ())?;
         let (kahe_config, vahe_config) = create_shell_configs(&aggregation_config)?;
+        let (expected_kahe_num_polynomials, expected_ahe_num_polynomials) =
+            expected_num_polynomials(&kahe_config, &vahe_config);
+        validate_server_state_proto(
+            accumulator_state_proto,
+            expected_kahe_num_polynomials,
+            expected_ahe_num_polynomials,
+        )?;
         let context_bytes = &aggregation_config.key_id;
         let kahe = Rc::new(ShellKahe::new(kahe_config, context_bytes)?);
         let vahe = Rc::new(ShellVahe::new(vahe_config, context_bytes)?);

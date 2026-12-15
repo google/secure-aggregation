@@ -108,6 +108,13 @@ where
         let proto = proto.as_view();
 
         let client_sum = if proto.has_client_sum_kahe() && proto.has_client_sum_ahe_recover() {
+            if proto.client_sum_kahe().poly().is_empty()
+                || proto.client_sum_ahe_recover().poly().is_empty()
+            {
+                return Err(status::invalid_argument(
+                    "ServerStateProto ciphertext sums must not be empty",
+                ));
+            }
             Some((
                 Kahe::Ciphertext::from_proto(proto.client_sum_kahe(), context.kahe())?,
                 Vahe::RecoverCiphertext::from_proto(
@@ -334,6 +341,19 @@ mod tests {
         let recovered =
             accumulator.recover_aggregation_result(&accumulator_state, &finalized_pd)?;
         verify_eq!(recovered, client_plaintext)?;
+
+        // Deserialization must reject empty ciphertext sums.
+        let mut empty_kahe_proto = accumulator_state.to_proto(&accumulator)?;
+        empty_kahe_proto.client_sum_kahe_mut().poly_mut().clear();
+        verify_true!(
+            CiphertextAccumulatorState::from_proto(empty_kahe_proto, &accumulator).is_err()
+        )?;
+
+        let mut empty_ahe_proto = accumulator_state.to_proto(&accumulator)?;
+        empty_ahe_proto.client_sum_ahe_recover_mut().poly_mut().clear();
+        verify_true!(
+            CiphertextAccumulatorState::from_proto(empty_ahe_proto, &accumulator).is_err()
+        )?;
 
         Ok(())
     }

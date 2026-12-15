@@ -14,9 +14,11 @@
 
 #include "willow/api/server_accumulator.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -689,6 +691,225 @@ TEST_F(ServerAccumulatorTest, FinalizesAndDecryptsCorrectly) {
                                                partial_decryption_response));
 
   EXPECT_EQ(result, encoded_data);
+}
+
+TEST_F(ServerAccumulatorTest, EmptyComponentAAttackerDoesNotPoisonHonestBatch) {
+  willow::EncodedData honest_data1 = {
+      {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
+  willow::EncodedData honest_data2 = {
+      {"test_vector", {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}}};
+  willow::EncodedData expected_sum = {
+      {"test_vector", {10, 12, 14, 16, 18, 20, 22, 24, 26, 28}}};
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto attacker_message,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce0")));
+  // Clear component_a and proof so the attacker sorts first ("nonce0") with a
+  // 0-polynomial partial-decryption ciphertext and 0-element proof.
+  attacker_message.mutable_ahe_ciphertext()->mutable_component_a()->Clear();
+  attacker_message.clear_proof();
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message1,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message2,
+      GenerateClientContribution(config_, honest_data2, public_key_,
+                                 PrefixedNonce("nonce2")));
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = honest_message1;
+  *messages.add_client_messages() = attacker_message;
+  *messages.add_client_messages() = honest_message2;
+  messages.mutable_nonce_range()->set_start("nonce0");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+  EXPECT_EQ(result, expected_sum);
+}
+
+TEST_F(ServerAccumulatorTest,
+       OversizedValidProofAttackerDoesNotPoisonHonestBatch) {
+  willow::EncodedData honest_data1 = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  willow::EncodedData honest_data2 = {
+      {"test_vector", {2, 3, 4, 5, 6, 7, 8, 9, 10, 11}}};
+  willow::EncodedData expected_sum = {
+      {"test_vector", {3, 5, 7, 9, 11, 13, 15, 17, 19, 21}}};
+
+  // Generate a cryptographically valid 2-polynomial AHE encryption + ZK proof
+  // under the same AHE parameters (`key_id` and `max_number_of_decryptors`) by
+  // using an AggregationConfig with >1000 elements (`kahe.log_n = 13 > 12`).
+  AggregationConfigProto large_config = config_;
+  (*large_config.mutable_vector_configs())["test_vector"].set_length(1001);
+  willow::EncodedData large_data = {
+      {"test_vector", std::vector<int64_t>(1001, 1)}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto large_message,
+      GenerateClientContribution(large_config, large_data, public_key_,
+                                 PrefixedNonce("nonce0")));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message1,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message2,
+      GenerateClientContribution(config_, honest_data2, public_key_,
+                                 PrefixedNonce("nonce2")));
+
+  // Pair the valid 2-polynomial `ahe_ciphertext` and `proof` from
+  // `large_message` with a valid `kahe_ciphertext` for `config_` so
+  // `ClientMessage::from_proto` succeeds.
+  ClientMessage attacker_message = large_message;
+  *attacker_message.mutable_kahe_ciphertext() =
+      honest_message1.kahe_ciphertext();
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = attacker_message;
+  *messages.add_client_messages() = honest_message1;
+  *messages.add_client_messages() = honest_message2;
+  messages.mutable_nonce_range()->set_start("nonce0");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+  EXPECT_EQ(result, expected_sum);
+}
+
+TEST_F(ServerAccumulatorTest,
+       MalformedComponentBOrKaheAttackerDoesNotPoisonHonestBatch) {
+  willow::EncodedData honest_data1 = {
+      {"test_vector", {3, 3, 3, 3, 3, 3, 3, 3, 3, 3}}};
+  willow::EncodedData honest_data2 = {
+      {"test_vector", {4, 4, 4, 4, 4, 4, 4, 4, 4, 4}}};
+  willow::EncodedData expected_sum = {
+      {"test_vector", {7, 7, 7, 7, 7, 7, 7, 7, 7, 7}}};
+
+  // Attacker 1: valid component_a + valid proof, but empty component_b.
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto empty_b_attacker,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce0")));
+  empty_b_attacker.mutable_ahe_ciphertext()->mutable_component_b()->Clear();
+
+  // Attacker 2: valid component_a + valid proof + valid component_b, but empty
+  // kahe_ciphertext.
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto empty_kahe_attacker,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce0b")));
+  empty_kahe_attacker.mutable_kahe_ciphertext()->Clear();
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message1,
+      GenerateClientContribution(config_, honest_data1, public_key_,
+                                 PrefixedNonce("nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto honest_message2,
+      GenerateClientContribution(config_, honest_data2, public_key_,
+                                 PrefixedNonce("nonce2")));
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = empty_b_attacker;
+  *messages.add_client_messages() = empty_kahe_attacker;
+  *messages.add_client_messages() = honest_message1;
+  *messages.add_client_messages() = honest_message2;
+  messages.mutable_nonce_range()->set_start("nonce0");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto result, final_result_decryptor->Decrypt(
+                                               partial_decryption_response));
+  EXPECT_EQ(result, expected_sum);
+}
+
+TEST_F(ServerAccumulatorTest, DeserializationRejectsInvalidCiphertextLengths) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      auto client_message,
+      GenerateClientContribution(config_, encoded_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+  ClientMessageRange messages;
+  *messages.add_client_messages() = client_message;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce2");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto serialized_state,
+                              accumulator_->ToSerializedState());
+  ServerAccumulatorState valid_state;
+  ASSERT_TRUE(valid_state.ParseFromString(serialized_state));
+
+  // Corrupted `client_sum_kahe` (extra polynomial via MergeFrom).
+  {
+    ServerAccumulatorState bad_state = valid_state;
+    bad_state.mutable_server_state()->mutable_client_sum_kahe()->MergeFrom(
+        valid_state.server_state().client_sum_kahe());
+    EXPECT_THAT(ServerAccumulator::CreateFromSerializedState(
+                    bad_state.SerializeAsString()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Corrupted `verifier_states[0].partial_dec_ciphertext_sum` (empty).
+  {
+    ServerAccumulatorState bad_state = valid_state;
+    bad_state.mutable_verifier_states(0)
+        ->mutable_partial_dec_ciphertext_sum()
+        ->Clear();
+    EXPECT_THAT(ServerAccumulator::CreateFromSerializedState(
+                    bad_state.SerializeAsString()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Corrupted `FinalResultDecryptorState` (`client_sum_ahe_recover` cleared).
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto finalized_result,
+                              std::move(*accumulator_).Finalize());
+  FinalResultDecryptorState decryptor_state;
+  ASSERT_TRUE(decryptor_state.ParseFromString(
+      finalized_result.final_result_decryptor_state()));
+  decryptor_state.mutable_server_state()
+      ->mutable_client_sum_ahe_recover()
+      ->clear_poly();
+  EXPECT_THAT(FinalResultDecryptor::CreateFromSerialized(
+                  decryptor_state.SerializeAsString()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

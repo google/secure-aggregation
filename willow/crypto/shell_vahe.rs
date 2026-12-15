@@ -290,6 +290,9 @@ impl VerifiableEncrypt for ShellVahe {
         nonce: &[u8],
         prng: &mut Self::Rng,
     ) -> Result<(Self::Ciphertext, Self::EncryptionProof), StatusError> {
+        if plaintext.is_empty() {
+            return Err(status::invalid_argument("Plaintext must not be empty."));
+        }
         let (ciphertext, metadata, wraparounds) =
             self.ahe.encrypt_with_verification_metadata(plaintext, pk, prng)?;
         let num_polynomials = ciphertext.component_a.0.len();
@@ -334,6 +337,9 @@ impl EncryptVerify for ShellVahe {
         nonce: &[u8],
     ) -> Status {
         let num_polynomials = ciphertext_component_a.0.len();
+        if num_polynomials == 0 {
+            return Err(status::invalid_argument("Ciphertext must not be empty."));
+        }
         if proof.0.len() != num_polynomials {
             return Err(status::permission_denied(
                 "Invalid proof. Proof length does not match number of polynomials in ciphertext.",
@@ -366,6 +372,9 @@ impl VerifiablePartialDec for ShellVahe {
         sk: &Self::SecretKeyShare,
         prng: &mut Self::Rng,
     ) -> Result<(Self::PartialDecryption, Self::PartialDecProof), StatusError> {
+        if ct_1.0.is_empty() {
+            return Err(status::invalid_argument("Ciphertext must not be empty."));
+        }
         let (pd, metadata) = self.ahe.partial_decrypt_with_verification_metadata(ct_1, sk, prng)?;
         let errors = metadata.errors;
         let wraparounds = metadata.wraparounds;
@@ -405,6 +414,14 @@ impl PartialDecVerify for ShellVahe {
         pd: &Self::PartialDecryption,
     ) -> Status {
         let num_polynomials = pd.0.len();
+        if num_polynomials == 0 {
+            return Err(status::invalid_argument("Partial decryption must not be empty."));
+        }
+        if ct_1.0.len() != num_polynomials {
+            return Err(status::invalid_argument(
+                "Partial decryption length does not match number of polynomials in ciphertext.",
+            ));
+        }
         if proof.0.len() != num_polynomials {
             return Err(status::permission_denied(
                 "Invalid proof. Proof length does not match number of polynomials in decryption.",
@@ -709,6 +726,89 @@ mod test {
         proof.0[0] = key_gen_proof.0;
         let status = vahe.verify_partial_dec(&proof, &ciphertext.component_a, &pd);
         assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verifiable_encrypt_empty_plaintext_fails() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (_, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let status = vahe.verifiable_encrypt(&vec![], &pk, NONCE, &mut prng);
+        assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_encrypt_empty_ciphertext_and_proof_fails() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (_, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (mut ciphertext, mut proof) =
+            vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        ciphertext.component_a.0.clear();
+        proof.0.clear();
+        let status = vahe.verify_encrypt(&proof, &ciphertext.component_a, NONCE);
+        assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verifiable_partial_dec_empty_ciphertext_fails() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (mut ciphertext, _) =
+            vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        ciphertext.component_a.0.clear();
+        let status = vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng);
+        assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_partial_dec_empty_fails() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (mut ciphertext, _) =
+            vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        let (mut pd, mut proof) =
+            vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng)?;
+        ciphertext.component_a.0.clear();
+        pd.0.clear();
+        proof.0.clear();
+        let status = vahe.verify_partial_dec(&proof, &ciphertext.component_a, &pd);
+        assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_partial_dec_mismatched_ciphertext_length_fails() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (short_ct, _) = vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        let (long_ct, _) = vahe.verifiable_encrypt(&vec![47i64; 256], &pk, NONCE, &mut prng)?;
+        let (short_pd, short_proof) =
+            vahe.verifiable_partial_dec(&short_ct.component_a, &sk_share, &mut prng)?;
+        let (long_pd, long_proof) =
+            vahe.verifiable_partial_dec(&long_ct.component_a, &sk_share, &mut prng)?;
+
+        // Partial decryption longer than ciphertext must return an error without panicking.
+        assert!(vahe.verify_partial_dec(&long_proof, &short_ct.component_a, &long_pd).is_err());
+        // Partial decryption shorter than ciphertext must also return an error.
+        assert!(vahe.verify_partial_dec(&short_proof, &long_ct.component_a, &short_pd).is_err());
         Ok(())
     }
 }
