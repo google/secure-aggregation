@@ -277,6 +277,16 @@ FfiStatus WriteRnsPolynomialToBuffer128(const RnsContext& rns_context,
   return MakeFfiStatus();
 }
 
+rust::Vec<uint64_t> GetMainPrimeModuli(const RnsContext& rns_context) {
+  auto moduli = rns_context.MainPrimeModuli();
+  rust::Vec<uint64_t> qs;
+  qs.reserve(moduli.size());
+  for (const auto* modulus : moduli) {
+    qs.push_back(modulus->Modulus());
+  }
+  return qs;
+}
+
 RnsPolynomialWrapper CloneRnsPolynomialWrapper(const RnsPolynomialWrapper* in) {
   return RnsPolynomialWrapper{
       .ptr = std::make_unique<secure_aggregation::RnsPolynomial>(

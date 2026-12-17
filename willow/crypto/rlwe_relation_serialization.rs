@@ -140,7 +140,6 @@ mod tests {
         let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
         let context = get_rns_context_ref(&ahe_parameters);
         let n = 4;
-        let q = 1000_000_009;
         let moduli = get_moduli(&ahe_parameters);
 
         let a_buffer = [1, 2, 3, 4];
@@ -161,7 +160,6 @@ mod tests {
             a: &a,
             flip_a: false,
             c: &c,
-            q: q,
             bound_e: 16,
             bound_r: 1,
         };

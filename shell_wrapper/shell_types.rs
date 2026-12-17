@@ -83,6 +83,10 @@ pub mod ffi {
             buffer: &mut [u64],
         ) -> FfiStatus;
 
+        // Sound: reads `rns_context` without retaining it and returns an owned copy of its
+        // main prime moduli (`RnsContext` only stores non-null `PrimeModulus` entries).
+        pub fn GetMainPrimeModuli(rns_context: &RnsContext) -> Vec<u64>;
+
         pub unsafe fn CloneRnsPolynomialWrapper(
             poly: *const RnsPolynomialWrapper,
         ) -> RnsPolynomialWrapper;
@@ -279,4 +283,13 @@ pub fn write_rns_polynomial_to_buffer_128(
         in_polynomial,
         output_buffer,
     ))
+}
+
+/// Returns the main prime moduli `{q_i}` of `rns_context`. Returns an error if
+/// `rns_context` is empty.
+pub fn get_main_prime_moduli(rns_context: &RnsContextRef) -> Result<Vec<u64>, status::StatusError> {
+    let rns_context = rns_context
+        .rns_context
+        .ok_or_else(|| status::invalid_argument("`rns_context` must be non-null."))?;
+    Ok(ffi::GetMainPrimeModuli(rns_context))
 }

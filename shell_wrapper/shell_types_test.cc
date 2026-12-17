@@ -14,6 +14,7 @@
 
 #include "shell_wrapper/shell_types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -432,6 +433,25 @@ TEST(ShellTypesTest, WriteRnsPolynomialToBuffer128FailsOnNullPoly) {
           rns_context, null_poly,
           rust::Slice<uint64_t>(buffer.data(), buffer.size()))),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-null")));
+}
+
+TEST(ShellTypesTest, GetMainPrimeModuliReturnsContextModuli) {
+  constexpr int num_public_polynomials = 1;
+  std::unique_ptr<std::string> public_seed;
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(GenerateSingleThreadHkdfSeed(public_seed)));
+  KahePublicParametersWrapper params_wrapper;
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(CreateKahePublicParametersWrapper(
+      kLogN, kLogT, ToRustSlice(kQs), num_public_polynomials,
+      ToRustSlice(*public_seed), &params_wrapper)));
+
+  ASSERT_NE(params_wrapper.ptr, nullptr);
+  const RnsContext& rns_context = GetRnsContext(*params_wrapper.ptr);
+  rust::Vec<uint64_t> qs = GetMainPrimeModuli(rns_context);
+
+  ASSERT_EQ(qs.size(), std::size(kQs));
+  for (size_t i = 0; i < std::size(kQs); ++i) {
+    EXPECT_EQ(qs[i], kQs[i]);
+  }
 }
 
 }  // namespace

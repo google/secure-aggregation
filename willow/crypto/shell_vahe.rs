@@ -98,7 +98,6 @@ impl_proof_list_serialization!(ShellPartialDecProof);
 /// Base type holding public VAHE configuration and C++ parameters.
 pub struct ShellVahe {
     ahe: ShellAhe,
-    q: u128,
     public_seed: Seed,
     rlwe_zk: RlweRelationProverVerifier,
 }
@@ -158,16 +157,12 @@ impl AheBase for ShellVahe {
             b"ShellVahe.public_seed",
             2 * seed_len, // Separate seeds for transcripts and proofs.
         )?;
-        let mut q = 1;
-        for modulus in &config.qs {
-            q *= *modulus as u128;
-        }
         let ahe = ShellAhe::new(config, context_string)?;
         let rlwe_zk = RlweRelationProverVerifier::new(
             &public_seed.as_bytes()[..seed_len as usize],
             ahe.num_coeffs(),
         );
-        Ok(ShellVahe { ahe: ahe, q: q, public_seed: public_seed, rlwe_zk: rlwe_zk })
+        Ok(ShellVahe { ahe, public_seed, rlwe_zk })
     }
 
     fn aggregate_public_key_shares<'a>(
@@ -251,7 +246,6 @@ impl VerifiableKeyGen for ShellVahe {
             a: &self.ahe.public_key_component_a()?,
             flip_a: true,
             c: &pk_share_b.0,
-            q: self.q,
             bound_r: 1,
             bound_e: 16,
         };
@@ -272,7 +266,6 @@ impl KeyGenVerify for ShellVahe {
             a: &self.ahe.public_key_component_a()?,
             flip_a: true,
             c: &key_share.0,
-            q: self.q,
             bound_r: 1,
             bound_e: 16,
         };
@@ -311,7 +304,6 @@ impl VerifiableEncrypt for ShellVahe {
                 a: &self.ahe.public_key_component_a()?,
                 flip_a: false,
                 c: &ciphertext.component_a.0[i],
-                q: self.q,
                 bound_r: 1,
                 bound_e: 16,
             };
@@ -349,7 +341,6 @@ impl EncryptVerify for ShellVahe {
                 a: &self.ahe.public_key_component_a()?,
                 flip_a: false,
                 c: &ciphertext_component_a.0[i],
-                q: self.q,
                 bound_r: 1,
                 bound_e: 16,
             };
@@ -385,7 +376,6 @@ impl VerifiablePartialDec for ShellVahe {
                 a: &ct_1.0[i],
                 flip_a: false,
                 c: &pd.0[i],
-                q: self.q,
                 bound_r: 1,
                 bound_e: self.ahe.flood_bound()?,
             };
@@ -419,7 +409,6 @@ impl PartialDecVerify for ShellVahe {
                 a: &ct_1.0[i],
                 flip_a: false,
                 c: &pd.0[i],
-                q: self.q,
                 bound_r: 1,
                 bound_e: self.ahe.flood_bound()?,
             };
