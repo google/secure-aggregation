@@ -20,7 +20,7 @@ use coordinator::Coordinator;
 use decryptor::{Decryptor, DecryptorState};
 use default_accumulator::{CiphertextAccumulatorState, DefaultCiphertextAccumulator};
 use default_client::DefaultClient;
-use default_verifier::{DefaultVerifier, VerifierState};
+use default_verifier::{strip_timestamp_prefix, DefaultVerifier, VerifierState};
 use googletest::prelude::container_eq;
 use googletest::{gtest, verify_eq, verify_that};
 use kahe_traits::KaheBase;
@@ -278,8 +278,9 @@ fn encrypt_decrypt_multiple_clients() -> googletest::Result<()> {
         client_messages.push(client_message);
     }
 
-    // Sort client messages by nonce.
-    client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    // Sort client messages by prefix-stripped nonce suffix.
+    client_messages
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
 
     // Handle client messages.
     for client_message in client_messages.clone() {
@@ -397,8 +398,9 @@ fn encrypt_decrypt_multiple_clients_including_invalid_proofs() -> googletest::Re
         client_messages.push(client_message);
     }
 
-    // Sort client messages by nonce.
-    client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    // Sort client messages by prefix-stripped nonce suffix.
+    client_messages
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
 
     // Handle client messages.
     for client_message in client_messages {
@@ -435,7 +437,8 @@ fn encrypt_decrypt_multiple_clients_including_invalid_proofs() -> googletest::Re
         client_message.proof = bad_proof.clone();
         client_messages.push(client_message);
     }
-    client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    client_messages
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
     for client_message in client_messages {
         // The client message is split and handled by the accumulator and verifier.
         let (_ciphertext_contribution, decryption_request_contribution) =
@@ -556,8 +559,9 @@ fn encrypt_decrypt_many_clients_decryptors() -> googletest::Result<()> {
         client_messages.push(client_message);
     }
 
-    // Sort client messages by nonce.
-    client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    // Sort client messages by prefix-stripped nonce suffix.
+    client_messages
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
 
     // Handle client messages.
     for client_message in client_messages {
@@ -689,8 +693,9 @@ fn encrypt_decrypt_no_dropout() -> googletest::Result<()> {
         client_messages.push(client_message);
     }
 
-    // Sort client messages by nonce.
-    client_messages.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    // Sort client messages by prefix-stripped nonce suffix.
+    client_messages
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
 
     // Handle client messages.
     for client_message in client_messages {

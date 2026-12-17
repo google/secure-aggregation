@@ -25,7 +25,7 @@ use client_traits::Client;
 use decryptor::DecryptorState;
 use default_accumulator::{CiphertextAccumulatorState, DefaultCiphertextAccumulator};
 use default_client::DefaultClient;
-use default_verifier::{DefaultVerifier, VerifierState};
+use default_verifier::{strip_timestamp_prefix, DefaultVerifier, VerifierState};
 use kahe_traits::KaheBase;
 use messages::{
     CiphertextContribution, DecryptionRequestContribution, DecryptorPublicKey,
@@ -222,7 +222,8 @@ fn setup_verifier_verify_client_message(args: &Args) -> VerifierInputs {
             inputs.accumulator.split_client_message(client_message).unwrap();
         decryption_request_contributions.push(decryption_request_contribution);
     }
-    decryption_request_contributions.sort_by(|a, b| a.nonce.cmp(&b.nonce));
+    decryption_request_contributions
+        .sort_by(|a, b| strip_timestamp_prefix(&a.nonce).cmp(strip_timestamp_prefix(&b.nonce)));
     VerifierInputs {
         verifier: inputs.verifier,
         verifier_state: inputs.verifier_state,
