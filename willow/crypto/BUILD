@@ -371,12 +371,28 @@ rust_test(
     ],
 )
 
+# Arithmetic helpers for zero-knowledge proofs.
+rust_library(
+    name = "zk_arithmetic",
+    srcs = ["zk_arithmetic.rs"],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "zk_arithmetic_test",
+    crate = ":zk_arithmetic",
+    deps = [
+        "@crate_index//:googletest",
+    ],
+)
+
 # RLWE relation zero-knowledge proof.
 rust_library(
     name = "zk_rlwe_relation",
     srcs = ["zk_rlwe_relation.rs"],
     visibility = ["//visibility:private"],
     deps = [
+        ":zk_arithmetic",
         ":zk_linear_innerproduct",
         ":zk_traits",
         "@protobuf//rust:protobuf",

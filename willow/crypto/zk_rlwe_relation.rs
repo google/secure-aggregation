@@ -18,6 +18,10 @@ use rand::RngExt;
 use shell_types::{
     get_main_prime_moduli, write_rns_polynomial_to_buffer_128, RnsContextRef, RnsPolynomial,
 };
+use zk_arithmetic::{
+    big_ge, big_mul_u64, big_pow2, ceil_log_2, i128_vec_from_u128_vec, mod_mult,
+    multiply_and_divide_signed, reduce_u256_le_mod_q,
+};
 use zk_linear_innerproduct::{LinearInnerProductProof, LinearInnerProductProverVerifier};
 use zk_traits::{
     LinearInnerProductProofStatement, LinearInnerProductProofWitness, RlweRelationProofStatement,
@@ -25,85 +29,6 @@ use zk_traits::{
 };
 
 const MAX_RHOS: usize = 32;
-
-// This function computes ((prodand_1*prodand_2) / q, (prodand_1*prodand_2) % q) over the integers
-// i.e. without overflow in the multiplication.
-fn multiply_and_divide(prodand_1: u128, prodand_2: u128, q: u128) -> (u128, u128) {
-    assert!(q < (1u128 << 126));
-    assert!(prodand_1 < q);
-    assert!(prodand_2 < q);
-    if q < 1u128 << 63 {
-        let product = prodand_1 * prodand_2;
-        let quotient = product / q;
-        let remainder = product - (quotient * q);
-        return (quotient, remainder);
-    }
-    let q = q as i128;
-    let prodand_1 = prodand_1 as i128;
-    let prodand_2 = prodand_2 as i128;
-    let m = 1i128 << 63;
-    // Break the prodands and q into higher and lower order bits.
-    let d = (q >> 63) as i128;
-    let e = (q & (m - 1)) as i128;
-    let hi_1 = prodand_1 >> 63;
-    let lo_1 = prodand_1 & (m - 1);
-    let hi_2 = prodand_2 >> 63;
-    let lo_2 = prodand_2 & (m - 1);
-    // Get the coefficients of the product in powers of m.
-    let a = (hi_1 * hi_2) as i128;
-    let b = (hi_1 * lo_2 + lo_1 * hi_2) as i128;
-    let c = (lo_1 * lo_2) as i128;
-    // result is congruent to a*m*m + b*m + c mod q.
-    let quot1 = a / d;
-    let alpha = a - (quot1 * d);
-    let beta = b - (quot1 * e);
-    // result is congruent to alpha*m*m + beta*m + c mod q, and alpha unlike a is < 2^63.
-    let gamma = alpha * m + beta;
-    // result is congruent to gamma*m + c mod q.
-    let quot2 = gamma / d;
-    let delta = gamma - (quot2 * d);
-    let epsilon = c - (quot2 * e);
-    // result is congruent to delta*m + epsilon mod q and delta is < 2^63.
-    let mut remainder = delta * m + epsilon;
-    let quot3 = remainder / q;
-    remainder = remainder - (quot3 * q);
-    let mut quotient = quot1 * m + quot2 + quot3;
-
-    // Fix the sign before conversion to u128 as integer division truncates towards zero.
-    if remainder < 0 {
-        remainder += q;
-        quotient -= 1;
-    }
-    (quotient as u128, remainder as u128)
-}
-
-fn mod_mult(prodand_1: u128, prodand_2: u128, q: u128) -> u128 {
-    // Implements (a*b)% q, without overflow in the multiplication.
-    // a and b should be < q and q should be < 2^126.
-    multiply_and_divide(prodand_1, prodand_2, q).1
-}
-
-// Implements (a*b)/q, without overflow in the multiplication.
-// abs(a) and b should be < q and q should be < 2^126.
-// These invariants are enforced by the multiply_and_divide function that this always calls.
-// product = upper*q + lower and lower in [0,q).
-fn multiply_and_divide_signed(prodand_1: i128, prodand_2: u128, q: u128) -> (i128, u128) {
-    if prodand_1 >= 0 {
-        let (upper, lower) = multiply_and_divide(prodand_1 as u128, prodand_2, q);
-        return (upper as i128, lower);
-    } else {
-        let (upper, lower) = multiply_and_divide((-prodand_1) as u128, prodand_2, q as u128);
-        if lower == 0 {
-            return (-(upper as i128), 0);
-        } else {
-            return (-(upper as i128) - 1, q - lower);
-        }
-    }
-}
-
-fn ceil_log_2(x: u128) -> u32 {
-    x.next_power_of_two().trailing_zeros()
-}
 
 fn unpack_rns_polynomial(
     context: &RnsContextRef,
@@ -134,38 +59,62 @@ fn scalar_vec_from_u128_vec(v: &[u128], q: u128) -> Vec<Scalar> {
     result
 }
 
-// Converts a vector of u128 in [0,q) to a vector of i128 in [-q/2, q/2], by possibly subtracting q
-// from each element.
-pub fn i128_vec_from_u128_vec(v: &[u128], q: u128) -> Vec<i128> {
-    let n = v.len();
-    let signed_q = q as i128;
-    let half_q = signed_q / 2;
-    let mut result = vec![0 as i128; n];
-    for i in 0..n {
-        result[i] = v[i] as i128;
-        if result[i] > half_q {
-            result[i] -= signed_q;
+// Returns the smallest number of evaluation points `k <= max_samples` needed so that a nonzero
+// polynomial of degree at most `2n - 1` over Z_q (whose smallest prime factor is `min_q_factor`)
+// vanishes at all `k` independent uniform points in Z_q with probability at most 2^{-lambda},
+// i.e., `min_q_factor^k >= 2^lambda * (2n - 1)^k`.
+// Returns `None` if `n == 0`, `min_q_factor <= 2n - 1`, or more than `max_samples` are required.
+fn calculate_samples_required(
+    n: usize,
+    min_q_factor: u64,
+    lambda: u32,
+    max_samples: usize,
+) -> Option<usize> {
+    let degree = u64::try_from(n).ok()?.checked_mul(2)?.checked_sub(1)?;
+    if min_q_factor <= degree {
+        return None;
+    }
+    if lambda == 0 {
+        return Some(0);
+    }
+    let mut lhs = vec![1u64];
+    let mut rhs = big_pow2(lambda);
+    for k in 1..=max_samples {
+        lhs = big_mul_u64(&lhs, min_q_factor);
+        rhs = big_mul_u64(&rhs, degree);
+        if big_ge(&lhs, &rhs) {
+            return Some(k);
         }
     }
-    result
+    None
 }
 
-// Returns the number of points a degree n polynomial over Z_q needs to be sampled at in order to
-// prove that it is equal to another polynomial with failure probability < 2^{-lambda}.
-fn calculate_samples_required(n: usize, q: u128, lambda: u128) -> u128 {
-    let bits_per_sample = ((q as f64) / (n as f64)).log2();
-    let samples_required = ((lambda as f64) / bits_per_sample).ceil() as u128;
-    samples_required
-}
-
-// Computes `q = prod(qs)` from the RNS context's main moduli `qs`, assuming every entry in `qs`
-// is prime. Rejects empty `qs`, entries `<= 1`, duplicate moduli (which break CRT unpacking in
-// SHELL), or products overflowing `u128`.
-fn derive_q_from_qs(qs: &[u64]) -> Result<u128, status::StatusError> {
-    if qs.is_empty() {
-        return Err(status::failed_precondition("RNS context must have at least one modulus."));
+// Samples `samples_required` evaluation points `rho` in `[0, q)` from `transcript` using 256-bit
+// wide reduction so modulo bias is negligible (< 2^{-131} per sample for q < 2^125).
+fn sample_rhos(transcript: &mut impl Transcript, q: u128, samples_required: usize) -> Vec<u128> {
+    let mut rho_vec = vec![0u128; MAX_RHOS];
+    let mut buf = [0u8; 32];
+    for j in 0..samples_required {
+        transcript.challenge_bytes(b"rho", &mut buf);
+        rho_vec[j] = reduce_u256_le_mod_q(&buf, q);
     }
+    rho_vec
+}
+
+struct ValidatedStatementParams {
+    q: u128,
+    samples_required: usize,
+}
+
+// Computes `(q, min_q_factor)` from the RNS context's main moduli `qs`, assuming every entry
+// in `qs` is prime. Rejects empty `qs`, entries `<= 1`, duplicate moduli (which break CRT unpacking
+// in SHELL), or products overflowing `u128`.
+fn derive_modulus_from_qs(qs: &[u64]) -> Result<(u128, u64), status::StatusError> {
+    let Some(&first) = qs.first() else {
+        return Err(status::failed_precondition("RNS context must have at least one modulus."));
+    };
     let mut q = 1u128;
+    let mut min_q_factor = first;
     for (i, &qi) in qs.iter().enumerate() {
         if qi <= 1 {
             return Err(status::failed_precondition("RNS moduli must be greater than 1."));
@@ -176,14 +125,18 @@ fn derive_q_from_qs(qs: &[u64]) -> Result<u128, status::StatusError> {
         q = q
             .checked_mul(qi as u128)
             .ok_or_else(|| status::failed_precondition("Product of RNS moduli overflows u128."))?;
+        min_q_factor = min_q_factor.min(qi);
     }
-    Ok(q)
+    Ok((q, min_q_factor))
 }
 
 fn check_statement_can_be_handled(
     statement: &RlweRelationProofStatement,
     n: usize,
-) -> Result<u128, status::StatusError> {
+) -> Result<ValidatedStatementParams, status::StatusError> {
+    if n == 0 {
+        return Err(status::failed_precondition("n must be positive."));
+    }
     // Check that the n of the statement matches that used at construction.
     if n != statement.n {
         return Err(status::failed_precondition(
@@ -191,9 +144,9 @@ fn check_statement_can_be_handled(
         ));
     }
     let qs = get_main_prime_moduli(&statement.context)?;
-    let q = derive_q_from_qs(&qs)?;
-    if q >= (1u128 << 126) {
-        return Err(status::failed_precondition("Product of RNS moduli must be less than 2^126."));
+    let (q, min_q_factor) = derive_modulus_from_qs(&qs)?;
+    if q >= (1u128 << 125) {
+        return Err(status::failed_precondition("Product of RNS moduli must be less than 2^125."));
     }
     let bound_e = statement.bound_e;
     let bound_r = statement.bound_r;
@@ -215,13 +168,14 @@ fn check_statement_can_be_handled(
             "q^2*n^(3/2)*2500 exceeds (or almost exceeds) 2^251 so the proof would overflow.",
         ));
     }
-    let samples_required = calculate_samples_required(n, q, 128) as usize;
-    if samples_required > MAX_RHOS {
-        return Err(status::failed_precondition(
-            "Too many samples required to prove the relation. n is too close to q, if we can't use a larger q or smaller n. We could change the constant MAX_RHOS to be larger.",
-        ));
-    }
-    Ok(q)
+    let samples_required = calculate_samples_required(n, min_q_factor, 128, MAX_RHOS).ok_or_else(
+        || {
+            status::failed_precondition(
+                "Too many samples required to prove the relation. n is too close to min_q_factor, if we can't use a larger modulus or smaller n. We could change the constant MAX_RHOS to be larger.",
+            )
+        },
+    )?;
+    Ok(ValidatedStatementParams { q, samples_required })
 }
 
 fn evaluate_public_polynomials(
@@ -712,7 +666,8 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         witness: &RlweRelationProofWitness,
         transcript: &mut (impl Transcript + Clone),
     ) -> Result<Self::Proof, status::StatusError> {
-        let q = check_statement_can_be_handled(statement, self.n)?;
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(statement, self.n)?;
 
         let n = self.n;
         let bound_e = statement.bound_e;
@@ -757,13 +712,7 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
         }
 
         // Select points rho at which to test that ar+e+vp = c mod q, where p(X) = X^n + 1.
-        let samples_required = calculate_samples_required(n, q, 128) as usize;
-        let mut rho_vec = vec![0u128; MAX_RHOS];
-        let mut buf = [0u8; 16];
-        for j in 0..samples_required {
-            transcript.challenge_bytes(b"rho", &mut buf);
-            rho_vec[j] = u128::from_le_bytes(buf) % q;
-        }
+        let rho_vec = sample_rhos(transcript, q, samples_required);
 
         let (arho_vec, crho_vec, prho_vec) =
             evaluate_public_polynomials(&rho_vec, &a, &c, n, q, samples_required);
@@ -978,7 +927,8 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
         proof: &RlweRelationProof,
         transcript: &mut impl Transcript,
     ) -> status::Status {
-        let q = check_statement_can_be_handled(statement, self.n)?;
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(statement, self.n)?;
 
         let n = self.n;
         let bound_e = statement.bound_e;
@@ -1019,13 +969,7 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
         transcript.append_message(b"witness commitment", &proof.comm_rev.to_bytes());
 
         // Select points rho at which to test that ar+e+vp = c mod q, where p(X) = X^n + 1.
-        let samples_required = calculate_samples_required(n, q, 128) as usize;
-        let mut rho_vec = vec![0u128; MAX_RHOS];
-        let mut buf = [0u8; 16];
-        for j in 0..samples_required {
-            transcript.challenge_bytes(b"rho", &mut buf);
-            rho_vec[j] = u128::from_le_bytes(buf) % q;
-        }
+        let rho_vec = sample_rhos(transcript, q, samples_required);
 
         transcript.append_message(b"w(rho) commitment", &proof.comm_wrho.to_bytes());
 
@@ -1117,47 +1061,6 @@ mod tests {
     use single_thread_hkdf::generate_seed;
 
     #[test]
-    fn test_multiply_and_divide_small() -> googletest::Result<()> {
-        let q = 1000_000_009;
-        let a = 1000_000_001;
-        let b = 1000_000_007;
-        let (quot, rem) = multiply_and_divide(a, b, q);
-        verify_eq!(rem, 16)?;
-        verify_eq!(quot, 999_999_999)?;
-        Ok(())
-    }
-
-    #[test]
-    fn test_multiply_and_divide_large() -> googletest::Result<()> {
-        let q = 161803398874989484820458683;
-        let a = 31415926535897932384626433;
-        let b = 27182818284590452353602874;
-        let (quot, rem) = multiply_and_divide(a, b, q);
-        verify_eq!(rem, 10914181099362234268679427)?;
-        verify_eq!(quot, 5277846004502927374273205)?;
-        Ok(())
-    }
-
-    #[test]
-    fn test_multiply_and_divide_signed() -> googletest::Result<()> {
-        let q1 = 5038389;
-        let q2 = 32114114030296089647;
-        let q = q1 * q2;
-        let a = 31415926535897932384626433;
-        let b = 27182818284590452353602874;
-        let (quot, rem) = multiply_and_divide_signed(a, b, q);
-        verify_eq!(rem, 10914181099362234268679427)?;
-        verify_eq!(quot, 5277846004502927374273205)?;
-        let (quot, rem) = multiply_and_divide_signed(-a, b, q);
-        verify_eq!(rem, 150889217775627250551779256)?;
-        verify_eq!(quot, -5277846004502927374273206)?;
-        let (quot, rem) = multiply_and_divide_signed(-(12345 * q1 as i128), q2, q);
-        verify_eq!(rem, 0)?;
-        verify_eq!(quot, -12345)?;
-        Ok(())
-    }
-
-    #[test]
     fn test_unpack_rns_polynomial() -> googletest::Result<()> {
         // We create an ahe_parameters instance to get the context reference and moduli objects.
         let qvec = vec![1000_000_009];
@@ -1175,68 +1078,112 @@ mod tests {
     }
 
     #[test]
-    fn test_i128_vec_from_u128_vec() -> googletest::Result<()> {
-        let q = 1000_000_009;
-        let unsigned_vector = [1, 1000_000_007, 3, 1000_000_005];
-        let expected_signed_vector = [1, -2, 3, -4];
-        let resultant_signed_vector = i128_vec_from_u128_vec(&unsigned_vector, q);
-        assert!(resultant_signed_vector.eq(&expected_signed_vector));
-        Ok(())
-    }
-
-    #[test]
     fn test_calculate_samples_required() -> googletest::Result<()> {
         let q = 1000_000_009;
-        let samples_required = calculate_samples_required(1000, q, 128) as usize;
-        verify_eq!(samples_required, 7)?;
-        let q = 1000_000_000_000_000_000_000_009;
-        let samples_required = calculate_samples_required(4096, q, 128) as usize;
-        verify_eq!(samples_required, 2)?;
+        let samples_required = calculate_samples_required(1000, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(7))?;
+
+        // Production 48-bit RNS prime and testing 35-bit RNS prime at n = 4096.
+        let q = 281474975662081;
+        let samples_required = calculate_samples_required(4096, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(4))?;
+
+        let q = 34359361537;
+        let samples_required = calculate_samples_required(4096, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(6))?;
+
+        // Distinguishes degree 2n - 1 (= 8191) from n (= 4096): (2^44 / 4096)^4 = 2^128,
+        // whereas (2^44 / 8191)^4 < 2^128 so 5 samples are required.
+        let q = 1u64 << 44;
+        let samples_required = calculate_samples_required(4096, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(5))?;
+
+        // Exact integer boundary cases, including u64::MAX (= 2^64 - 1) where f64 rounds up to 2^64.
+        let q = 6;
+        let samples_required = calculate_samples_required(2, q, 10, MAX_RHOS);
+        verify_eq!(samples_required, Some(10))?;
+
+        let q = 5;
+        let samples_required = calculate_samples_required(2, q, 10, MAX_RHOS);
+        verify_eq!(samples_required, Some(14))?;
+
+        let q = 1u64 << 32;
+        let samples_required = calculate_samples_required(1, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(4))?;
+
+        let q = (1u64 << 32) - 1;
+        let samples_required = calculate_samples_required(1, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(5))?;
+
+        let q = u64::MAX;
+        let samples_required = calculate_samples_required(1, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, Some(3))?;
+
+        // Invalid or too-many-samples inputs.
+        let q = 1000_000_009;
+        let samples_required = calculate_samples_required(0, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, None)?;
+
+        let q = 7;
+        let samples_required = calculate_samples_required(4, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, None)?;
+
+        let q = 6;
+        let samples_required = calculate_samples_required(4, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, None)?;
+
+        let q = 40961;
+        let samples_required = calculate_samples_required(4096, q, 128, MAX_RHOS);
+        verify_eq!(samples_required, None)?;
         Ok(())
     }
 
     #[test]
-    fn test_derive_q_from_qs() -> googletest::Result<()> {
-        assert!(derive_q_from_qs(&[])
+    fn test_derive_modulus_from_qs() -> googletest::Result<()> {
+        assert!(derive_modulus_from_qs(&[])
             .err()
             .expect("Empty qs should be rejected.")
             .message()
             .contains("at least one modulus"));
-        assert!(derive_q_from_qs(&[1000_000_009, 0])
+        assert!(derive_modulus_from_qs(&[1000_000_009, 0])
             .err()
             .expect("Zero modulus should be rejected.")
             .message()
             .contains("greater than 1"));
-        assert!(derive_q_from_qs(&[1])
+        assert!(derive_modulus_from_qs(&[1])
             .err()
             .expect("Modulus 1 should be rejected.")
             .message()
             .contains("greater than 1"));
-        assert!(derive_q_from_qs(&[1000_000_009, 1])
+        assert!(derive_modulus_from_qs(&[1000_000_009, 1])
             .err()
             .expect("Composite context with modulus 1 should be rejected.")
             .message()
             .contains("greater than 1"));
-        assert!(derive_q_from_qs(&[1000_000_009, 1000_000_009])
+        assert!(derive_modulus_from_qs(&[1000_000_009, 1000_000_009])
             .err()
             .expect("Duplicate moduli should be rejected.")
             .message()
             .contains("distinct"));
-        assert!(derive_q_from_qs(&[1000_000_009, 1000_000_033, 1000_000_009])
+        assert!(derive_modulus_from_qs(&[1000_000_009, 1000_000_033, 1000_000_009])
             .err()
             .expect("Non-adjacent duplicate moduli should be rejected.")
             .message()
             .contains("distinct"));
-        assert!(derive_q_from_qs(&[281474976546817, 281474975662081, 281474975563777])
+        assert!(derive_modulus_from_qs(&[281474976546817, 281474975662081, 281474975563777])
             .err()
             .expect("Product overflowing u128 should be rejected.")
             .message()
             .contains("overflows u128"));
 
-        verify_eq!(derive_q_from_qs(&[1000_000_009])?, 1000_000_009u128)?;
-        let q1 = 281474976546817u64;
-        let q2 = 281474975662081u64;
-        verify_eq!(derive_q_from_qs(&[q1, q2])?, (q1 as u128) * (q2 as u128))?;
+        verify_eq!(derive_modulus_from_qs(&[1000_000_009])?, (1000_000_009u128, 1000_000_009u64))?;
+        // Unsorted multi-prime slice still returns the smallest factor as min_q_factor.
+        let q_large = 281474976546817u64;
+        let q_small = 281474975662081u64;
+        verify_eq!(
+            derive_modulus_from_qs(&[q_large, q_small])?,
+            ((q_large as u128) * (q_small as u128), q_small)
+        )?;
         Ok(())
     }
 
@@ -1336,8 +1283,9 @@ mod tests {
             bound_e: 16,
             bound_r: 1,
         };
-        let derived_q = check_statement_can_be_handled(&statement, 4096)?;
-        verify_eq!(derived_q, (q1 as u128) * (q2 as u128))?;
+        let validated = check_statement_can_be_handled(&statement, 4096)?;
+        verify_eq!(validated.q, (q1 as u128) * (q2 as u128))?;
+        verify_eq!(validated.samples_required, 4)?;
         Ok(())
     }
 
@@ -1433,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_statement_can_be_handled_rejects_q_at_least_2_pow_126() -> googletest::Result<()>
+    fn test_check_statement_can_be_handled_rejects_q_at_least_2_pow_125() -> googletest::Result<()>
     {
         // Three 43-bit NTT-friendly primes whose product lies in (2^127, 2^128).
         let large_qvec = vec![6219777024001u64, 6219777064961u64, 6219777138689u64];
@@ -1456,9 +1404,9 @@ mod tests {
         };
         assert!(check_statement_can_be_handled(&statement, n)
             .err()
-            .expect("RNS context with q >= 2^126 should be rejected without panicking.")
+            .expect("RNS context with q >= 2^125 should be rejected without panicking.")
             .message()
-            .contains("2^126"));
+            .contains("2^125"));
         Ok(())
     }
 
@@ -1486,6 +1434,117 @@ mod tests {
             .expect("Overflowing q + bound_e + bound_r should be rejected without panicking.")
             .message()
             .contains("overflow"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_statement_can_be_handled_rejects_small_factor_in_composite_q(
+    ) -> googletest::Result<()> {
+        // Composite q = q1 * q2 is ~63 bits, which would pass if checked against q,
+        // but its smallest prime factor q1 = 40961 derived from context requires 56 > MAX_RHOS.
+        let qvec = vec![281474975662081u64, 40961u64];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters =
+            create_public_parameters(12, 14001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let n = 4096;
+        let moduli = get_moduli(&ahe_parameters);
+        let poly_buffer = [1; 4096];
+        let a = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&poly_buffer, n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context: get_rns_context_ref(&ahe_parameters),
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        assert!(check_statement_can_be_handled(&statement, n)
+            .err()
+            .expect("Small prime factor in composite q should exceed MAX_RHOS.")
+            .message()
+            .contains("samples"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_valid_rlwe_relation_proof_composite_q_rho_sampling() -> googletest::Result<()> {
+        #[derive(Clone)]
+        struct RhoCountingTranscript {
+            inner: MerlinTranscript,
+            rho_draw_lengths: Vec<usize>,
+        }
+
+        impl Transcript for RhoCountingTranscript {
+            fn append_message(&mut self, label: &'static [u8], message: &[u8]) {
+                self.inner.append_message(label, message);
+            }
+
+            fn append_u64(&mut self, label: &'static [u8], message: u64) {
+                self.inner.append_u64(label, message);
+            }
+
+            fn challenge_bytes(&mut self, label: &'static [u8], dest: &mut [u8]) {
+                self.inner.challenge_bytes(label, dest);
+                if label == b"rho" {
+                    self.rho_draw_lengths.push(dest.len());
+                }
+            }
+        }
+
+        let q1 = 1000_000_009u64;
+        let q2 = 1000_000_033u64;
+        let qvec = vec![q1, q2];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        let a_buffer = [1, 2, 3, 4];
+        let r_buffer = [1, 0, 1, -1];
+        let e_buffer = [5, -9, 1, 12];
+        let c_buffer = [5, -8, 9, 17];
+        let v_buffer = [-1, -1, 4, 0];
+
+        let a = read_small_rns_polynomial_from_buffer(&a_buffer, n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&c_buffer, n as u64, &moduli)?;
+        let r = read_small_rns_polynomial_from_buffer(&r_buffer, n as u64, &moduli)?;
+        let e = read_small_rns_polynomial_from_buffer(&e_buffer, n as u64, &moduli)?;
+        let v = read_small_rns_polynomial_from_buffer(&v_buffer, n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let witness = RlweRelationProofWitness { r: &r, e: &e, v: &v };
+        let transcript_initializer = b"Rlwe Composite q Test Transcript";
+
+        let prover = RlweRelationProverVerifier::new(b"42", statement.n);
+        let mut prover_tx = RhoCountingTranscript {
+            inner: MerlinTranscript::new(transcript_initializer),
+            rho_draw_lengths: Vec::new(),
+        };
+        let proof = prover.prove(&statement, &witness, &mut prover_tx)?;
+
+        let verifier = RlweRelationProverVerifier::new(b"42", statement.n);
+        let mut verifier_tx = RhoCountingTranscript {
+            inner: MerlinTranscript::new(transcript_initializer),
+            rho_draw_lengths: Vec::new(),
+        };
+        verifier.verify(&statement, &proof, &mut verifier_tx)?;
+
+        // For min_q_factor = 1000_000_009 and degree 2*4 - 1 = 7, 5 samples of 32 bytes each are
+        // required (whereas composite q = q1 * q2 would only have drawn 3).
+        verify_eq!(prover_tx.rho_draw_lengths, vec![32; 5])?;
+        verify_eq!(verifier_tx.rho_draw_lengths, vec![32; 5])?;
         Ok(())
     }
 
