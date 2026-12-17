@@ -376,6 +376,7 @@ cc_library(
         "@cxx.rs//:core",
         "//ffi_utils:cxx_utils",
         "//ffi_utils:status_cc",
+        "@tink_cc//tink:secret_data",
         "@tink_cc//tink/subtle",
     ],
 )
