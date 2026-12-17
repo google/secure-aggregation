@@ -768,7 +768,11 @@ mod test {
         AheBase, AheEncrypt, AheKeygen, ExportCiphertext, ExportEncryptionMetadata,
         ExportPublicParameters, PartialDec, Recover,
     };
-    use googletest::{expect_eq, gtest, matchers::eq, verify_false, verify_that};
+    use googletest::{
+        expect_eq, gtest,
+        matchers::{eq, gt, lt},
+        verify_false, verify_that,
+    };
     use prng_traits::SecurePrng;
     use proto_serialization_traits::{FromProto, ToProto};
     use shell_testing_parameters::make_ahe_config;
@@ -1048,6 +1052,74 @@ mod test {
         let ct_export = ahe.export_ciphertext(&ciphertext)?;
         expect_eq!(ct_export.0, ahe.export_ciphertext(&ciphertext.component_b)?);
         expect_eq!(ct_export.1, ahe.export_ciphertext(&ciphertext.component_a)?);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_partial_decrypt_wide_flooding_noise() -> googletest::Result<()> {
+        const WIDE_S_FLOOD: f64 = 4.81659e+19;
+        let config = ShellAheConfig {
+            log_n: 12,
+            t: 262145,
+            qs: vec![281474976546817, 281474975662081],
+            s_flood: WIDE_S_FLOOD,
+        };
+        let q: u128 = config.qs.iter().map(|&x| x as u128).product();
+        let q_half = q / 2;
+
+        let ahe = ShellAhe::new(config, CONTEXT_BYTES)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+
+        let (sk_share, pk_share, _) = ahe.key_gen(&mut prng)?;
+        let pk = ahe.aggregate_public_key_shares(&[pk_share])?;
+        let pt = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let (ciphertext, _) = ahe.encrypt(&pt, &pk, &mut prng)?;
+
+        let (pd, metadata) = ahe.partial_decrypt_with_verification_metadata(
+            &ciphertext.component_a,
+            &sk_share,
+            &mut prng,
+        )?;
+        let decrypted = ahe.recover(&pd, &ciphertext.component_b, Some(pt.len()))?;
+        verify_that!(&pt, eq(&decrypted[..pt.len()]))?;
+
+        verify_that!(metadata.errors.len(), eq(1))?;
+        let flood_coeffs = ahe.export_rns_polynomial(&metadata.errors[0])?;
+        let flood_bound = ahe.flood_bound()?;
+
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut max_abs = 0u128;
+        let mut num_positive = 0usize;
+        let mut num_negative = 0usize;
+        for &coeff in &flood_coeffs {
+            let signed: i128 = if coeff > q_half { -((q - coeff) as i128) } else { coeff as i128 };
+            let abs_val = signed.unsigned_abs();
+            verify_that!(abs_val, lt(flood_bound))?;
+            if abs_val > max_abs {
+                max_abs = abs_val;
+            }
+            if signed > 0 {
+                num_positive += 1;
+            } else if signed < 0 {
+                num_negative += 1;
+            }
+            let signed_f64 = signed as f64;
+            sum += signed_f64;
+            sum_sq += signed_f64 * signed_f64;
+        }
+
+        let n = flood_coeffs.len() as f64;
+        let mean = sum / n;
+        let std_dev = (sum_sq / n - mean * mean).sqrt();
+
+        verify_that!(num_positive, gt(0))?;
+        verify_that!(num_negative, gt(0))?;
+        verify_that!(max_abs, gt(1u128 << 63))?;
+        verify_that!(mean.abs(), lt(0.15 * WIDE_S_FLOOD))?;
+        verify_that!(std_dev, gt(0.85 * WIDE_S_FLOOD))?;
+        verify_that!(std_dev, lt(1.15 * WIDE_S_FLOOD))?;
         Ok(())
     }
 }
