@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -129,11 +130,29 @@ FfiStatus CreateAhePublicParameters(uint64_t log_n, uint64_t t,
   if (!error_params.ok()) {
     return MakeFfiStatus(error_params.status());
   }
+  if (!std::isfinite(s_base_flood) || s_base_flood <= 0) {
+    return MakeFfiStatus(absl::InvalidArgumentError(
+        "`s_base_flood` must be positive and finite."));
+  }
+  if (!std::isfinite(s_flood) || s_flood < s_base_flood) {
+    return MakeFfiStatus(absl::InvalidArgumentError(
+        "`s_flood` must be finite and at least `s_base_flood`."));
+  }
+  // Use a 128-bit discrete Gaussian sampler so flooding parameters wider than
+  // a single 64-bit RNS limb remain within the representable integer range.
   auto dg_sampler_flood =
-      rlwe::DiscreteGaussianSampler<secure_aggregation::Integer>::Create(
-          s_base_flood);
+      s_flood > s_base_flood
+          ? rlwe::DiscreteGaussianSampler<absl::uint128>::CreateGeneric(
+                s_base_flood)
+          : rlwe::DiscreteGaussianSampler<absl::uint128>::Create(s_base_flood);
   if (!dg_sampler_flood.ok()) {
     return MakeFfiStatus(dg_sampler_flood.status());
+  }
+  if (s_flood > s_base_flood) {
+    if (auto num_iterations = (*dg_sampler_flood)->NumIterations(s_flood);
+        !num_iterations.ok()) {
+      return MakeFfiStatus(num_iterations.status());
+    }
   }
 
   out->rlwe_public_parameter = std::move(rlwe_public_parameter.value());

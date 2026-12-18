@@ -700,4 +700,30 @@ mod test {
         assert!(status.is_err());
         Ok(())
     }
+
+    #[gtest]
+    fn test_verifiable_partial_dec_wide_flooding_noise() -> googletest::Result<()> {
+        // Production Willow AHE parameters where s_flood = 4.81659e+19 exceeds 2^64.
+        let config = ShellAheConfig {
+            log_n: 12,
+            t: 262145,
+            qs: vec![281474976546817, 281474975662081],
+            s_flood: 4.81659e+19,
+        };
+        let vahe = ShellVahe::new(config, CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, key_gen_proof) = vahe.verifiable_key_gen(&mut prng)?;
+        vahe.verify_key_gen(&key_gen_proof, &pk_share)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let plaintext = vec![47i64; 8];
+        let (ciphertext, enc_proof) = vahe.verifiable_encrypt(&plaintext, &pk, NONCE, &mut prng)?;
+        vahe.verify_encrypt(&enc_proof, &ciphertext.component_a, NONCE)?;
+        let (pd, dec_proof) =
+            vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng)?;
+        vahe.verify_partial_dec(&dec_proof, &ciphertext.component_a, &pd)?;
+        let decrypted = vahe.recover(&pd, &ciphertext.component_b, Some(plaintext.len()))?;
+        assert_eq!(&decrypted[..plaintext.len()], &plaintext);
+        Ok(())
+    }
 }
