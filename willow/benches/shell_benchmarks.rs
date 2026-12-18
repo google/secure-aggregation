@@ -145,7 +145,10 @@ fn setup_base(args: &Args) -> BaseInputs {
     let accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let verifier_state = VerifierState::default();
 
     // Decryptor generates public key share via setup contribution.

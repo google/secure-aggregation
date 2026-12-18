@@ -43,6 +43,10 @@ pub fn strip_timestamp_prefix(nonce: &[u8]) -> &[u8] {
 /// The verifier struct, containing a WillowCommon instance.
 pub struct DefaultVerifier<Vahe: VaheBase> {
     pub vahe: Rc<Vahe>,
+    /// Optional expected AHE plaintext length (for example, `kahe.secret_key_plaintext_len()`).
+    /// When set, `verify_and_include`, `merge_states`, and `create_partial_decryption_request`
+    /// enforce the exact expected ciphertext polynomial count in addition to non-empty and NTT checks.
+    pub expected_plaintext_len: Option<usize>,
 }
 
 impl<Vahe: VaheBase> HasVahe for DefaultVerifier<Vahe> {
@@ -106,6 +110,19 @@ impl<Vahe: VaheBase> VerifierState<Vahe> {
             Ok(())
         }
     }
+
+    /// Ensures that the wrapped state and its accumulated ciphertext are valid for `vahe`.
+    pub fn validate_with(
+        &self,
+        vahe: &Vahe,
+        expected_plaintext_len: Option<usize>,
+    ) -> status::Status {
+        if let Some(state) = &self.0 {
+            state.validate()?;
+            vahe.validate_pd_ciphertext(&state.partial_dec_ciphertext_sum, expected_plaintext_len)?;
+        }
+        Ok(())
+    }
 }
 
 impl<Vahe: VaheBase> Default for VerifierState<Vahe> {
@@ -167,7 +184,7 @@ where
                     proto.nonce_upper_bound().to_vec(),
                 ),
             }));
-            state.validate()?;
+            state.validate_with(context.vahe(), None)?;
             Ok(state)
         } else {
             Ok(VerifierState(None))
@@ -194,6 +211,10 @@ where
         contribution: DecryptionRequestContribution<Vahe>,
         state: &mut Self::VerifierState,
     ) -> Result<(), status::StatusError> {
+        self.vahe.validate_pd_ciphertext(
+            &contribution.partial_dec_ciphertext,
+            self.expected_plaintext_len,
+        )?;
         self.vahe.verify_encrypt(
             &contribution.proof,
             &contribution.partial_dec_ciphertext,
@@ -202,19 +223,24 @@ where
         let bounds_nonce = strip_timestamp_prefix(&contribution.nonce);
         if let Some(ref mut state) = state.0 {
             state.validate()?;
+            self.vahe.validate_pd_ciphertext(
+                &state.partial_dec_ciphertext_sum,
+                self.expected_plaintext_len,
+            )?;
             let smaller_than_left = bounds_nonce < state.nonce_bounds.0.as_slice();
             let larger_than_right = bounds_nonce > state.nonce_bounds.1.as_slice();
-            if smaller_than_left {
-                state.nonce_bounds.0 = bounds_nonce.to_vec();
-            } else if larger_than_right {
-                state.nonce_bounds.1 = bounds_nonce.to_vec();
-            } else {
+            if !smaller_than_left && !larger_than_right {
                 return Err(status::failed_precondition("`contribution.nonce` lies within the interval of nonces already processed. To avoid this, sort contributions by nonce."))?;
             }
             self.vahe.add_pd_ciphertexts_in_place(
                 &contribution.partial_dec_ciphertext,
                 &mut state.partial_dec_ciphertext_sum,
             )?;
+            if smaller_than_left {
+                state.nonce_bounds.0 = bounds_nonce.to_vec();
+            } else {
+                state.nonce_bounds.1 = bounds_nonce.to_vec();
+            }
         } else {
             let bounds_nonce = bounds_nonce.to_vec();
             state.0 = Some(NonemptyVerifierState {
@@ -231,10 +257,10 @@ where
         state1: Self::VerifierState,
         state2: Self::VerifierState,
     ) -> Result<Self::VerifierState, status::StatusError> {
+        state1.validate_with(&self.vahe, self.expected_plaintext_len)?;
+        state2.validate_with(&self.vahe, self.expected_plaintext_len)?;
         match (&state1.0, &state2.0) {
             (Some(state1), Some(state2)) => {
-                state1.validate()?;
-                state2.validate()?;
                 // Check for overlap between nonce intervals. Overlap occurs if
                 // state1.nonce_bounds.0 <= state2.nonce_bounds.1 AND state2.nonce_bounds.0 <= state1.nonce_bounds.1.
                 if state1.nonce_bounds.0 <= state2.nonce_bounds.1
@@ -257,10 +283,7 @@ where
                     nonce_bounds: bounds,
                 })))
             }
-            (None, Some(state)) | (Some(state), None) => {
-                state.validate()?;
-                Ok(VerifierState(Some((*state).clone())))
-            }
+            (None, Some(state)) | (Some(state), None) => Ok(VerifierState(Some((*state).clone()))),
             (None, None) => Ok(VerifierState(None)),
         }
     }
@@ -270,8 +293,8 @@ where
         &self,
         state: Self::VerifierState,
     ) -> Result<PartialDecryptionRequest<Vahe>, status::StatusError> {
+        state.validate_with(&self.vahe, self.expected_plaintext_len)?;
         if let Some(state) = state.0 {
-            state.validate()?;
             Ok(PartialDecryptionRequest {
                 partial_dec_ciphertext: state.partial_dec_ciphertext_sum,
                 aggregation_config: None,
@@ -343,7 +366,10 @@ mod tests {
             DefaultCiphertextAccumulator { kahe: Rc::clone(&kahe), vahe: Rc::clone(&vahe) };
 
         // Create verifier.
-        let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+        let verifier = DefaultVerifier {
+            vahe: Rc::clone(&vahe),
+            expected_plaintext_len: kahe.secret_key_plaintext_len(),
+        };
 
         // Decryptor generates public key.
         let public_key = decryptor.create_public_key(&mut decryptor_state)?;
@@ -395,7 +421,10 @@ mod tests {
         let decryptor = SingleDecryptor::new_with_randomly_generated_seed(Rc::clone(&vahe))?;
         let accumulator =
             DefaultCiphertextAccumulator { kahe: Rc::clone(&kahe), vahe: Rc::clone(&vahe) };
-        let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+        let verifier = DefaultVerifier {
+            vahe: Rc::clone(&vahe),
+            expected_plaintext_len: kahe.secret_key_plaintext_len(),
+        };
         let public_key = decryptor.create_public_key(&mut decryptor_state)?;
 
         let client_plaintext = HashMap::from([(
@@ -657,6 +686,202 @@ mod tests {
         verify_that!(
             verifier.verify_and_include(contribution, &mut state),
             status_is(status::StatusErrorCode::PERMISSION_DENIED)
+        )
+    }
+
+    #[gtest]
+    fn verify_and_include_rejects_empty_and_non_ntt_ciphertext() -> googletest::Result<()> {
+        let setup = setup()?;
+        let mut state = VerifierState::default();
+
+        // Empty partial decryption ciphertext with empty proof fails without mutating state.
+        let mut empty_contribution = setup.decryption_request_contribution.clone();
+        empty_contribution.partial_dec_ciphertext.0.clear();
+        empty_contribution.proof.0.clear();
+        verify_that!(
+            setup.verifier.verify_and_include(empty_contribution, &mut state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_true!(state.0.is_none())?;
+
+        // Non-NTT partial decryption ciphertext fails without mutating state.
+        let mut ct_proto = setup
+            .decryption_request_contribution
+            .partial_dec_ciphertext
+            .to_proto(setup.verifier.vahe())?;
+        ct_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct = <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(
+            ct_proto,
+            setup.verifier.vahe(),
+        )?;
+        let non_ntt_contribution = DecryptionRequestContribution {
+            partial_dec_ciphertext: non_ntt_ct,
+            proof: setup.decryption_request_contribution.proof.clone(),
+            nonce: setup.decryption_request_contribution.nonce.clone(),
+        };
+        verify_that!(
+            setup.verifier.verify_and_include(non_ntt_contribution, &mut state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_true!(state.0.is_none())
+    }
+
+    #[gtest]
+    fn verify_and_include_preserves_nonce_bounds_on_mismatched_poly_count() -> googletest::Result<()>
+    {
+        use prng_traits::SecurePrng;
+        use single_thread_hkdf::SingleThreadHkdfPrng;
+        use vahe_traits::VerifiableEncrypt;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let verifier = DefaultVerifier { vahe: Rc::clone(&vahe), expected_plaintext_len: None };
+        let decryptor = SingleDecryptor::new_with_randomly_generated_seed(Rc::clone(&vahe))?;
+        let mut decryptor_state = DecryptorState::default();
+        let public_key = decryptor.create_public_key(&mut decryptor_state)?;
+
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+
+        let nonce1 = b"\x00\x00\x00\x01a1";
+        let (ct1, proof1) =
+            vahe.verifiable_encrypt(&vec![1i64; 8], &public_key, nonce1, &mut prng)?;
+        let contrib1 = DecryptionRequestContribution {
+            partial_dec_ciphertext: ct1.component_a,
+            proof: proof1,
+            nonce: nonce1.to_vec(),
+        };
+
+        // Valid 2-polynomial ciphertext with valid 2-element proof for a later nonce.
+        let nonce2 = b"\x00\x00\x00\x01a2";
+        let (ct2, proof2) =
+            vahe.verifiable_encrypt(&vec![1i64; 5000], &public_key, nonce2, &mut prng)?;
+        let contrib2 = DecryptionRequestContribution {
+            partial_dec_ciphertext: ct2.component_a,
+            proof: proof2,
+            nonce: nonce2.to_vec(),
+        };
+
+        let mut state = VerifierState::default();
+        verifier.verify_and_include(contrib1, &mut state)?;
+        verify_eq!(state.0.as_ref().unwrap().nonce_bounds, (b"a1".to_vec(), b"a1".to_vec()))?;
+
+        verify_that!(
+            verifier.verify_and_include(contrib2, &mut state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        // Nonce bounds must remain unchanged when ciphertext addition fails.
+        verify_eq!(state.0.as_ref().unwrap().nonce_bounds, (b"a1".to_vec(), b"a1".to_vec()))
+    }
+
+    #[gtest]
+    fn verify_and_include_rejects_mismatched_first_contribution_when_expected_len_set(
+    ) -> googletest::Result<()> {
+        use prng_traits::SecurePrng;
+        use single_thread_hkdf::SingleThreadHkdfPrng;
+        use vahe_traits::VerifiableEncrypt;
+
+        let vahe = Rc::new(ShellVahe::new(create_shell_ahe_config(1)?, CONTEXT_STRING)?);
+        let verifier =
+            DefaultVerifier { vahe: Rc::clone(&vahe), expected_plaintext_len: Some(4096) };
+        let decryptor = SingleDecryptor::new_with_randomly_generated_seed(Rc::clone(&vahe))?;
+        let mut decryptor_state = DecryptorState::default();
+        let public_key = decryptor.create_public_key(&mut decryptor_state)?;
+
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+
+        // Valid 2-polynomial ciphertext with valid proof when verifier expects 1 polynomial.
+        let nonce = b"\x00\x00\x00\x01a1";
+        let (ct_two_poly, proof_two_poly) =
+            vahe.verifiable_encrypt(&vec![1i64; 5000], &public_key, nonce, &mut prng)?;
+        let contrib = DecryptionRequestContribution {
+            partial_dec_ciphertext: ct_two_poly.component_a,
+            proof: proof_two_poly,
+            nonce: nonce.to_vec(),
+        };
+
+        let mut state = VerifierState::default();
+        verify_that!(
+            verifier.verify_and_include(contrib, &mut state),
+            status_is(status::StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_true!(state.0.is_none())
+    }
+
+    #[gtest]
+    fn from_proto_merge_and_create_request_reject_malformed_states() -> googletest::Result<()> {
+        let setup = setup()?;
+        let mut valid_state = VerifierState::default();
+        setup
+            .verifier
+            .verify_and_include(setup.decryption_request_contribution.clone(), &mut valid_state)?;
+        let valid_proto = valid_state.to_proto(&setup.verifier)?;
+
+        // from_proto rejects empty and non-NTT partial_dec_ciphertext_sum.
+        let mut empty_proto = valid_proto.clone();
+        empty_proto.partial_dec_ciphertext_sum_mut().poly_mut().clear();
+        verify_that!(
+            VerifierState::from_proto(empty_proto, &setup.verifier),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+
+        let mut non_ntt_proto = valid_proto.clone();
+        non_ntt_proto
+            .partial_dec_ciphertext_sum_mut()
+            .poly_mut()
+            .get_mut(0)
+            .unwrap()
+            .set_is_ntt(false);
+        verify_that!(
+            VerifierState::from_proto(non_ntt_proto, &setup.verifier),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+
+        // Single-sided merge_states and create_partial_decryption_request reject non-NTT and
+        // wrong-poly-count states.
+        let mut bad_ct_proto = valid_proto.partial_dec_ciphertext_sum().to_owned();
+        bad_ct_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct = <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(
+            bad_ct_proto,
+            setup.verifier.vahe(),
+        )?;
+        let non_ntt_state = VerifierState(Some(NonemptyVerifierState {
+            partial_dec_ciphertext_sum: non_ntt_ct,
+            nonce_bounds: (b"a1".to_vec(), b"a1".to_vec()),
+        }));
+        verify_that!(
+            setup.verifier.merge_states(non_ntt_state.clone(), VerifierState::default()),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+        verify_that!(
+            setup.verifier.merge_states(VerifierState::default(), non_ntt_state.clone()),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+        verify_that!(
+            setup.verifier.create_partial_decryption_request(non_ntt_state),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+
+        // Wrong polynomial count (2 polys when verifier expects 1 poly) is rejected on merge and
+        // create_partial_decryption_request.
+        let mut extra_ct_proto = valid_proto.partial_dec_ciphertext_sum().to_owned();
+        let first_poly = extra_ct_proto.poly().get(0).unwrap().to_owned();
+        extra_ct_proto.poly_mut().push(first_poly);
+        let extra_ct = <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(
+            extra_ct_proto,
+            setup.verifier.vahe(),
+        )?;
+        let extra_state = VerifierState(Some(NonemptyVerifierState {
+            partial_dec_ciphertext_sum: extra_ct,
+            nonce_bounds: (b"a1".to_vec(), b"a1".to_vec()),
+        }));
+        verify_that!(
+            setup.verifier.merge_states(extra_state.clone(), VerifierState::default()),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
+        )?;
+        verify_that!(
+            setup.verifier.create_partial_decryption_request(extra_state),
+            err(status_is(status::StatusErrorCode::INVALID_ARGUMENT))
         )
     }
 }

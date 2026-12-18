@@ -56,6 +56,13 @@ pub trait KaheBase: Sized {
         right: &mut Self::Ciphertext,
     ) -> Result<(), StatusError>;
 
+    /// Validates that `ct` has the expected structure and representation for this KAHE instance.
+    fn validate_ciphertext(&self, ct: &Self::Ciphertext) -> Result<(), StatusError>;
+
+    /// Returns the number of coefficients in a serialized secret key (used to determine the
+    /// expected AHE plaintext length), if fixed for this KAHE scheme.
+    fn secret_key_plaintext_len(&self) -> Option<usize>;
+
     /// Randomness source, typically a SecurePrng.
     type Rng: SecurePrng;
 }

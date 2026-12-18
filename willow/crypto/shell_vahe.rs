@@ -218,6 +218,30 @@ impl AheBase for ShellVahe {
         self.ahe.get_recover_ciphertext(ct)
     }
 
+    fn validate_pd_ciphertext(
+        &self,
+        ct: &Self::PartialDecCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError> {
+        self.ahe.validate_pd_ciphertext(ct, expected_plaintext_len)
+    }
+
+    fn validate_recover_ciphertext(
+        &self,
+        ct: &Self::RecoverCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError> {
+        self.ahe.validate_recover_ciphertext(ct, expected_plaintext_len)
+    }
+
+    fn validate_partial_decryption(
+        &self,
+        pd: &Self::PartialDecryption,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError> {
+        self.ahe.validate_partial_decryption(pd, expected_plaintext_len)
+    }
+
     fn add_partial_decryptions_in_place(
         &self,
         left: &Self::PartialDecryption,
@@ -260,6 +284,11 @@ impl VerifiableKeyGen for ShellVahe {
 
 impl KeyGenVerify for ShellVahe {
     fn verify_key_gen(&self, proof: &ShellKeyGenProof, key_share: &Self::PublicKeyShare) -> Status {
+        if !key_share.0.is_ntt() {
+            return Err(status::invalid_argument(
+                "Public key share polynomial must be in NTT form.",
+            ));
+        }
         let statement = RlweRelationProofStatement {
             n: self.ahe.num_coeffs(),
             context: self.ahe.rns_context(),
@@ -326,10 +355,18 @@ impl EncryptVerify for ShellVahe {
         nonce: &[u8],
     ) -> Status {
         let num_polynomials = ciphertext_component_a.0.len();
+        if num_polynomials == 0 {
+            return Err(status::invalid_argument(
+                "Ciphertext must contain at least one polynomial.",
+            ));
+        }
         if proof.0.len() != num_polynomials {
             return Err(status::permission_denied(
                 "Invalid proof. Proof length does not match number of polynomials in ciphertext.",
             ));
+        }
+        if ciphertext_component_a.0.iter().any(|poly| !poly.is_ntt()) {
+            return Err(status::invalid_argument("Ciphertext polynomials must be in NTT form."));
         }
 
         let mut transcript = self.transcript(b"encryption")?;
@@ -395,9 +432,24 @@ impl PartialDecVerify for ShellVahe {
         pd: &Self::PartialDecryption,
     ) -> Status {
         let num_polynomials = pd.0.len();
+        if num_polynomials == 0 {
+            return Err(status::invalid_argument(
+                "Partial decryption must contain at least one polynomial.",
+            ));
+        }
+        if ct_1.0.len() != num_polynomials {
+            return Err(status::invalid_argument(
+                "Partial decryption length does not match ciphertext length.",
+            ));
+        }
         if proof.0.len() != num_polynomials {
             return Err(status::permission_denied(
                 "Invalid proof. Proof length does not match number of polynomials in decryption.",
+            ));
+        }
+        if ct_1.0.iter().any(|poly| !poly.is_ntt()) || pd.0.iter().any(|poly| !poly.is_ntt()) {
+            return Err(status::invalid_argument(
+                "Partial decryption and ciphertext polynomials must be in NTT form.",
             ));
         }
 
@@ -437,6 +489,7 @@ impl PartialDec for ShellVahe {
         sk: &Self::SecretKeyShare,
         prng: &mut Self::Rng,
     ) -> Result<Self::PartialDecryption, StatusError> {
+        self.validate_pd_ciphertext(ct_1, None)?;
         self.ahe.partial_decrypt(ct_1, sk, prng)
     }
 }
@@ -451,6 +504,8 @@ impl Recover for ShellVahe {
         ct_0: &Self::RecoverCiphertext,
         plaintex_len: Option<usize>,
     ) -> Result<Self::Plaintext, StatusError> {
+        self.validate_partial_decryption(pd, plaintex_len)?;
+        self.validate_recover_ciphertext(ct_0, plaintex_len)?;
         self.ahe.recover(pd, ct_0, plaintex_len)
     }
 }
@@ -698,6 +753,133 @@ mod test {
         proof.0[0] = key_gen_proof.0;
         let status = vahe.verify_partial_dec(&proof, &ciphertext.component_a, &pd);
         assert!(status.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_encrypt_rejects_empty_ciphertext() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let empty_ct = shell_ahe::PartialDecCiphertext(vec![]);
+        let empty_proof = ShellEncryptionProof(vec![]);
+        let err = vahe.verify_encrypt(&empty_proof, &empty_ct, NONCE).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_encrypt_rejects_non_ntt_ciphertext() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (_, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let plaintext = vec![47i64; 8];
+        let (ciphertext, proof) = vahe.verifiable_encrypt(&plaintext, &pk, NONCE, &mut prng)?;
+
+        let mut ct_a_proto = ciphertext.component_a.to_proto(&vahe)?;
+        ct_a_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct_a =
+            <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(ct_a_proto, &vahe)?;
+
+        let err = vahe.verify_encrypt(&proof, &non_ntt_ct_a, NONCE).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_partial_dec_rejects_empty_and_non_ntt() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let empty_ct = shell_ahe::PartialDecCiphertext(vec![]);
+        let empty_pd = shell_ahe::PartialDecryption(vec![]);
+        let empty_proof = ShellPartialDecProof(vec![]);
+        let err = vahe.verify_partial_dec(&empty_proof, &empty_ct, &empty_pd).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (ciphertext, _) = vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        let (pd, proof) =
+            vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng)?;
+
+        let mut pd_proto = pd.to_proto(&vahe)?;
+        pd_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_pd = <ShellVahe as AheBase>::PartialDecryption::from_proto(pd_proto, &vahe)?;
+        let err =
+            vahe.verify_partial_dec(&proof, &ciphertext.component_a, &non_ntt_pd).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        // Non-NTT ct_1 paired with valid NTT pd must also be rejected.
+        let mut ct_1_proto = ciphertext.component_a.to_proto(&vahe)?;
+        ct_1_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct_1 =
+            <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(ct_1_proto, &vahe)?;
+        let err = vahe.verify_partial_dec(&proof, &non_ntt_ct_1, &pd).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        // Mismatched ct_1 and pd lengths should return InvalidArgument instead of panicking.
+        let err = vahe.verify_partial_dec(&proof, &empty_ct, &pd).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_verify_key_gen_rejects_non_ntt_key_share() -> googletest::Result<()> {
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (_, pk_share, proof) = vahe.verifiable_key_gen(&mut prng)?;
+
+        let mut pk_share_proto = pk_share.to_proto(&vahe)?;
+        pk_share_proto.poly_mut().set_is_ntt(false);
+        let non_ntt_pk_share =
+            <ShellVahe as AheBase>::PublicKeyShare::from_proto(pk_share_proto, &vahe)?;
+
+        let err = vahe.verify_key_gen(&proof, &non_ntt_pk_share).unwrap_err();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_partial_decrypt_and_recover_reject_empty_and_non_ntt() -> googletest::Result<()> {
+        use ahe_traits::{PartialDec, Recover};
+
+        let vahe = ShellVahe::new(make_ahe_config(), CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let (ciphertext, _) = vahe.verifiable_encrypt(&vec![47i64; 8], &pk, NONCE, &mut prng)?;
+        let (pd, _) = vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng)?;
+
+        let empty_ct_a = shell_ahe::PartialDecCiphertext(vec![]);
+        let empty_ct_b = shell_ahe::RecoverCiphertext(vec![]);
+        let empty_pd = shell_ahe::PartialDecryption(vec![]);
+
+        let err = vahe.partial_decrypt(&empty_ct_a, &sk_share, &mut prng).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        let err = vahe.verifiable_partial_dec(&empty_ct_a, &sk_share, &mut prng).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        let mut ct_a_proto = ciphertext.component_a.to_proto(&vahe)?;
+        ct_a_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct_a =
+            <ShellVahe as AheBase>::PartialDecCiphertext::from_proto(ct_a_proto, &vahe)?;
+        let err = vahe.partial_decrypt(&non_ntt_ct_a, &sk_share, &mut prng).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+        let err = vahe.verifiable_partial_dec(&non_ntt_ct_a, &sk_share, &mut prng).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        // ShellVahe::recover rejects empty inputs even when plaintext_len is None.
+        let err = vahe.recover(&empty_pd, &empty_ct_b, None).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
+
+        let mut pd_proto = pd.to_proto(&vahe)?;
+        pd_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_pd = <ShellVahe as AheBase>::PartialDecryption::from_proto(pd_proto, &vahe)?;
+        let err = vahe.recover(&non_ntt_pd, &ciphertext.component_b, None).err().unwrap();
+        assert_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT);
         Ok(())
     }
 }

@@ -72,7 +72,10 @@ fn encrypt_decrypt_one() -> googletest::Result<()> {
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Decryptor generates public key.
@@ -141,7 +144,10 @@ fn encrypt_decrypt_one_serialized() -> googletest::Result<()> {
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Decryptor generates public key.
@@ -256,7 +262,10 @@ fn encrypt_decrypt_multiple_clients() -> googletest::Result<()> {
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Decryptor generates public key share.
@@ -376,7 +385,10 @@ fn encrypt_decrypt_multiple_clients_including_invalid_proofs() -> googletest::Re
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Decryptor generates public key share.
@@ -509,7 +521,10 @@ fn encrypt_decrypt_many_clients_decryptors() -> googletest::Result<()> {
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Create coordinator.
@@ -656,7 +671,10 @@ fn encrypt_decrypt_no_dropout() -> googletest::Result<()> {
     let mut accumulator_state = CiphertextAccumulatorState::default();
 
     // Create verifier.
-    let verifier = DefaultVerifier { vahe: Rc::clone(&vahe) };
+    let verifier = DefaultVerifier {
+        vahe: Rc::clone(&vahe),
+        expected_plaintext_len: kahe.secret_key_plaintext_len(),
+    };
     let mut verifier_state = VerifierState::default();
 
     // Create coordinator.

@@ -98,6 +98,10 @@ pub mod ffi {
         pub fn RustVecToRnsPolynomialVecWrapper(
             v: Vec<RnsPolynomialWrapper>,
         ) -> RnsPolynomialVecWrapper;
+
+        // Sound: reads the boolean `is_ntt_` field of `RnsPolynomial`.
+        #[cxx_name = "IsNttForm"]
+        pub fn is_ntt(self: &RnsPolynomial) -> bool;
     }
 }
 

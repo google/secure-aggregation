@@ -23,6 +23,7 @@
 #include "ffi_utils/status_matchers.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "shell_encryption/rns/rns_serialization.pb.h"
 #include "willow/api/client.h"
 #include "willow/input_encoding/codec.h"
 #include "willow/proto/shell/ciphertexts.pb.h"
@@ -167,7 +168,7 @@ TEST_F(ServerAccumulatorTest, ProcessSingleMessageSucceeds) {
   EXPECT_EQ(state.processed_nonce_ranges(0).end(), "nonce2");
 }
 
-TEST_F(ServerAccumulatorTest, ProcessMessageOutOfRangeFails) {
+TEST_F(ServerAccumulatorTest, ProcessClientMessagesSkipsOutOfRangeMessage) {
   willow::EncodedData encoded_data = {
       {"test_vector", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}};
   std::string nonce = PrefixedNonce("nonce1");
@@ -179,9 +180,65 @@ TEST_F(ServerAccumulatorTest, ProcessMessageOutOfRangeFails) {
   messages.mutable_nonce_range()->set_start("nonce2");
   messages.mutable_nonce_range()->set_end("nonce3");
 
-  EXPECT_THAT(accumulator_->ProcessClientMessages(messages),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("outside of range")));
+  // Out-of-range client messages are skipped rather than failing the batch.
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+  EXPECT_THAT(std::move(*accumulator_).Finalize(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("Must handle at least one client message")));
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesSkipsOutOfRangeAndKeepsValidMessages) {
+  willow::EncodedData valid_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  willow::EncodedData skipped_data = {
+      {"test_vector", {5, 5, 5, 5, 5, 5, 5, 5, 5, 5}}};
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage below_start_msg,
+      GenerateClientContribution(config_, skipped_data, public_key_,
+                                 PrefixedNonce("nonce0")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage in_range_msg1,
+      GenerateClientContribution(config_, valid_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage in_range_msg2,
+      GenerateClientContribution(config_, valid_data, public_key_,
+                                 PrefixedNonce("nonce2")));
+  // Half-open range [nonce1, nonce3) excludes nonce3.
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage at_end_msg,
+      GenerateClientContribution(config_, skipped_data, public_key_,
+                                 PrefixedNonce("nonce3")));
+
+  ClientMessageRange messages;
+  *messages.add_client_messages() = below_start_msg;
+  *messages.add_client_messages() = in_range_msg1;
+  *messages.add_client_messages() = at_end_msg;
+  *messages.add_client_messages() = in_range_msg2;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce3");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+
+  willow::EncodedData expected_data = {
+      {"test_vector", {2, 4, 6, 8, 10, 12, 14, 16, 18, 20}}};
+  EXPECT_EQ(result, expected_data);
 }
 
 TEST_F(ServerAccumulatorTest, ProcessRangeTwiceFails) {
@@ -864,6 +921,342 @@ TEST_F(ServerAccumulatorTest,
   willow::EncodedData expected_data = {
       {"test_vector", {4, 4, 4, 4, 4, 4, 4, 4, 4, 4}}};
   EXPECT_EQ(result, expected_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       MergeSuffixShardedAccumulatorsWithOverlappingTimestamps) {
+  willow::EncodedData encoded_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+
+  // Use 16-byte [4B big-endian timestamp][12B suffix] nonces across two
+  // suffix-sharded accumulators whose timestamps span multiple seconds and
+  // overlap across shards (shard 1: t=100s and t=105s; shard 2: t=102s and
+  // t=103s).
+  std::string suffix_a1(12, '\x10');
+  std::string suffix_a2(12, '\x40');
+  std::string suffix_b1(12, '\x90');
+  std::string suffix_b2(12, '\xc0');
+  std::string range_start_1(12, '\x00');
+  std::string range_mid(12, '\x80');
+  std::string range_end_2(12, '\xff');
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg_a1,
+      GenerateClientContribution(
+          config_, encoded_data, public_key_,
+          PrefixedNonceWithPrefix("\x00\x00\x00\x64", suffix_a1)));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg_a2,
+      GenerateClientContribution(
+          config_, encoded_data, public_key_,
+          PrefixedNonceWithPrefix("\x00\x00\x00\x69", suffix_a2)));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg_b1,
+      GenerateClientContribution(
+          config_, encoded_data, public_key_,
+          PrefixedNonceWithPrefix("\x00\x00\x00\x66", suffix_b1)));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg_b2,
+      GenerateClientContribution(
+          config_, encoded_data, public_key_,
+          PrefixedNonceWithPrefix("\x00\x00\x00\x67", suffix_b2)));
+
+  ClientMessageRange shard1;
+  *shard1.add_client_messages() = msg_a2;
+  *shard1.add_client_messages() = msg_a1;
+  shard1.mutable_nonce_range()->set_start(range_start_1);
+  shard1.mutable_nonce_range()->set_end(range_mid);
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(shard1));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(auto accumulator2,
+                              ServerAccumulator::Create(config_));
+  ClientMessageRange shard2;
+  *shard2.add_client_messages() = msg_b2;
+  *shard2.add_client_messages() = msg_b1;
+  shard2.mutable_nonce_range()->set_start(range_mid);
+  shard2.mutable_nonce_range()->set_end(range_end_2);
+  SECAGG_ASSERT_OK(accumulator2->ProcessClientMessages(shard2));
+
+  SECAGG_ASSERT_OK(accumulator_->Merge(std::move(accumulator2)));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+
+  willow::EncodedData expected_data = {
+      {"test_vector", {4, 8, 12, 16, 20, 24, 28, 32, 36, 40}}};
+  EXPECT_EQ(result, expected_data);
+}
+
+TEST_F(ServerAccumulatorTest,
+       ProcessClientMessagesSkipsEmptyMismatchedAndNonNttCiphertexts) {
+  willow::EncodedData valid_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  auto make_valid_msg = [&](const std::string& suffix) {
+    return GenerateClientContribution(config_, valid_data, public_key_,
+                                      PrefixedNonce(suffix));
+  };
+
+  // Generate each message with a valid proof for its own nonce before mutating
+  // only the targeted ciphertext component, so rejection depends on shape/NTT
+  // validation rather than nonce-mismatch proof failure.
+
+  // 1. Empty AHE ciphertext (0 polynomials) with 0 proofs.
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage empty_ahe,
+                              make_valid_msg("nonce1"));
+  empty_ahe.mutable_ahe_ciphertext()->mutable_component_a()->clear_poly();
+  empty_ahe.mutable_ahe_ciphertext()->mutable_component_b()->clear_poly();
+  empty_ahe.clear_proof();
+
+  // 2. Empty KAHE ciphertext (0 polynomials).
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage empty_kahe,
+                              make_valid_msg("nonce2"));
+  empty_kahe.mutable_kahe_ciphertext()->clear_poly();
+
+  // 3. Mismatched KAHE polynomial count (2 polynomials when config expects 1).
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage extra_kahe,
+                              make_valid_msg("nonce3"));
+  *extra_kahe.mutable_kahe_ciphertext()->add_poly() =
+      extra_kahe.kahe_ciphertext().poly(0);
+
+  // 4. Mismatched AHE component_b polynomial count (2 polynomials when 1
+  // expected).
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage extra_ahe_b,
+                              make_valid_msg("nonce4"));
+  *extra_ahe_b.mutable_ahe_ciphertext()->mutable_component_b()->add_poly() =
+      extra_ahe_b.ahe_ciphertext().component_b().poly(0);
+
+  // 5. Non-NTT KAHE ciphertext polynomial.
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage non_ntt_kahe,
+                              make_valid_msg("nonce5"));
+  non_ntt_kahe.mutable_kahe_ciphertext()->mutable_poly(0)->set_is_ntt(false);
+
+  // 6. Non-NTT AHE component_b polynomial.
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage non_ntt_ahe_b,
+                              make_valid_msg("nonce6"));
+  non_ntt_ahe_b.mutable_ahe_ciphertext()
+      ->mutable_component_b()
+      ->mutable_poly(0)
+      ->set_is_ntt(false);
+
+  // 7. Non-NTT AHE component_a polynomial.
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage non_ntt_ahe_a,
+                              make_valid_msg("nonce7"));
+  non_ntt_ahe_a.mutable_ahe_ciphertext()
+      ->mutable_component_a()
+      ->mutable_poly(0)
+      ->set_is_ntt(false);
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(ClientMessage valid_message,
+                              make_valid_msg("nonce9"));
+
+  // All invalid messages have smaller nonce suffixes than `valid_message` so
+  // they are evaluated before the accumulator/verifier states are initialized.
+  ClientMessageRange messages;
+  *messages.add_client_messages() = empty_ahe;
+  *messages.add_client_messages() = empty_kahe;
+  *messages.add_client_messages() = extra_kahe;
+  *messages.add_client_messages() = extra_ahe_b;
+  *messages.add_client_messages() = non_ntt_kahe;
+  *messages.add_client_messages() = non_ntt_ahe_b;
+  *messages.add_client_messages() = non_ntt_ahe_a;
+  *messages.add_client_messages() = valid_message;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce:");
+
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string partial_decryption_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      willow::EncodedData result,
+      final_result_decryptor->Decrypt(partial_decryption_response));
+
+  // Only `valid_message` should be included in the aggregation result.
+  EXPECT_EQ(result, valid_data);
+}
+
+TEST_F(ServerAccumulatorTest, ProcessClientMessagesRejectsInvalidNonceRange) {
+  willow::EncodedData valid_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg,
+      GenerateClientContribution(config_, valid_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+
+  ClientMessageRange empty_range;
+  *empty_range.add_client_messages() = msg;
+  empty_range.mutable_nonce_range()->set_start("nonce1");
+  empty_range.mutable_nonce_range()->set_end("nonce1");
+  EXPECT_THAT(accumulator_->ProcessClientMessages(empty_range),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ClientMessageRange inverted_range;
+  *inverted_range.add_client_messages() = msg;
+  inverted_range.mutable_nonce_range()->set_start("nonce2");
+  inverted_range.mutable_nonce_range()->set_end("nonce1");
+  EXPECT_THAT(accumulator_->ProcessClientMessages(inverted_range),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ServerAccumulatorTest,
+       CreateFromSerializedStateRejectsMalformedCiphertexts) {
+  willow::EncodedData valid_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg,
+      GenerateClientContribution(config_, valid_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+  ClientMessageRange messages;
+  *messages.add_client_messages() = msg;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce2");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(std::string serialized_state,
+                              accumulator_->ToSerializedState());
+  ServerAccumulatorState valid_state;
+  ASSERT_TRUE(valid_state.ParseFromString(serialized_state));
+
+  // Non-NTT KAHE sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    bad.mutable_server_state()
+        ->mutable_client_sum_kahe()
+        ->mutable_poly(0)
+        ->set_is_ntt(false);
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Extra-poly KAHE sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    *bad.mutable_server_state()->mutable_client_sum_kahe()->add_poly() =
+        bad.server_state().client_sum_kahe().poly(0);
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Non-NTT AHE recover sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    bad.mutable_server_state()
+        ->mutable_client_sum_ahe_recover()
+        ->mutable_poly(0)
+        ->set_is_ntt(false);
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Empty AHE recover sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    bad.mutable_server_state()->mutable_client_sum_ahe_recover()->clear_poly();
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Non-NTT verifier state ciphertext sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    bad.mutable_verifier_states(0)
+        ->mutable_partial_dec_ciphertext_sum()
+        ->mutable_poly(0)
+        ->set_is_ntt(false);
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Wrong-poly-count verifier state ciphertext sum.
+  {
+    ServerAccumulatorState bad = valid_state;
+    *bad.mutable_verifier_states(0)
+         ->mutable_partial_dec_ciphertext_sum()
+         ->add_poly() =
+        bad.verifier_states(0).partial_dec_ciphertext_sum().poly(0);
+    EXPECT_THAT(
+        ServerAccumulator::CreateFromSerializedState(bad.SerializeAsString()),
+        StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST_F(ServerAccumulatorTest,
+       FinalResultDecryptorRejectsNonNttAndMalformedPartialDecryption) {
+  willow::EncodedData valid_data = {
+      {"test_vector", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}};
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      ClientMessage msg,
+      GenerateClientContribution(config_, valid_data, public_key_,
+                                 PrefixedNonce("nonce1")));
+  ClientMessageRange messages;
+  *messages.add_client_messages() = msg;
+  messages.mutable_nonce_range()->set_start("nonce1");
+  messages.mutable_nonce_range()->set_end("nonce2");
+  SECAGG_ASSERT_OK(accumulator_->ProcessClientMessages(messages));
+
+  SECAGG_ASSERT_OK_AND_ASSIGN(FinalizedAccumulatorResult finalized_result,
+                              std::move(*accumulator_).Finalize());
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::string serialized_pd_response,
+      decryptor_->GenerateSerializedPartialDecryptionResponse(
+          finalized_result.decryption_request()));
+  SECAGG_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FinalResultDecryptor> final_result_decryptor,
+      FinalResultDecryptor::CreateFromSerialized(
+          finalized_result.final_result_decryptor_state()));
+
+  PartialDecryptionResponse valid_pd;
+  ASSERT_TRUE(valid_pd.ParseFromString(serialized_pd_response));
+
+  // Non-NTT partial decryption must be rejected rather than silently mixing
+  // NTT and coefficient domains.
+  {
+    PartialDecryptionResponse bad = valid_pd;
+    bad.mutable_partial_decryption()->mutable_poly(0)->set_is_ntt(false);
+    EXPECT_THAT(final_result_decryptor->Decrypt(bad.SerializeAsString()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Empty partial decryption must be rejected.
+  {
+    PartialDecryptionResponse bad = valid_pd;
+    bad.mutable_partial_decryption()->clear_poly();
+    EXPECT_THAT(final_result_decryptor->Decrypt(bad.SerializeAsString()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Mismatched polynomial count partial decryption must be rejected.
+  {
+    PartialDecryptionResponse bad = valid_pd;
+    *bad.mutable_partial_decryption()->add_poly() =
+        bad.partial_decryption().poly(0);
+    EXPECT_THAT(final_result_decryptor->Decrypt(bad.SerializeAsString()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 }  // namespace
