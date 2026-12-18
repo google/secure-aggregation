@@ -296,6 +296,94 @@ fn update_public_vec_for_range_proof(
     }
 }
 
+// Independent non-zero challenge scalars used to combine the five round commitments.
+#[derive(Clone, Copy)]
+struct RoundCombinationScalars {
+    beta_rev: Scalar,
+    beta_wrho: Scalar,
+    beta_y_r: Scalar,
+    beta_y_e: Scalar,
+    beta_y_vw: Scalar,
+}
+
+// Samples a non-zero scalar challenge from `transcript` using 512-bit wide reduction.
+fn sample_nonzero_challenge_scalar(
+    transcript: &mut impl Transcript,
+    label: &'static [u8],
+) -> Result<Scalar, status::StatusError> {
+    const MAX_ATTEMPTS: usize = 64;
+    let mut buf = [0u8; 64];
+    for _ in 0..MAX_ATTEMPTS {
+        transcript.challenge_bytes(label, &mut buf);
+        let scalar = Scalar::from_bytes_mod_order_wide(&buf);
+        if scalar != Scalar::ZERO {
+            return Ok(scalar);
+        }
+    }
+    Err(status::internal("Failed to sample a non-zero challenge scalar from transcript."))
+}
+
+fn sample_round_combination_scalars(
+    transcript: &mut impl Transcript,
+) -> Result<RoundCombinationScalars, status::StatusError> {
+    Ok(RoundCombinationScalars {
+        beta_rev: sample_nonzero_challenge_scalar(transcript, b"beta_rev")?,
+        beta_wrho: sample_nonzero_challenge_scalar(transcript, b"beta_wrho")?,
+        beta_y_r: sample_nonzero_challenge_scalar(transcript, b"beta_y_r")?,
+        beta_y_e: sample_nonzero_challenge_scalar(transcript, b"beta_y_e")?,
+        beta_y_vw: sample_nonzero_challenge_scalar(transcript, b"beta_y_vw")?,
+    })
+}
+
+// Scales each round's slice of `public_vec` by the inverse of its combination scalar so that
+// the inner product with the correspondingly scaled witness slices is preserved.
+fn scale_public_vec_for_round_combination(
+    public_vec: &mut [Scalar],
+    n: usize,
+    range_comm_offset: usize,
+    betas: &RoundCombinationScalars,
+) {
+    debug_assert_eq!(range_comm_offset, 3 * n + MAX_RHOS);
+    debug_assert_eq!(public_vec.len(), range_comm_offset + 384);
+
+    let inv_rev = betas.beta_rev.invert();
+    let inv_wrho = betas.beta_wrho.invert();
+    let inv_y_r = betas.beta_y_r.invert();
+    let inv_y_e = betas.beta_y_e.invert();
+    let inv_y_vw = betas.beta_y_vw.invert();
+
+    for entry in &mut public_vec[0..3 * n] {
+        *entry *= inv_rev;
+    }
+    for entry in &mut public_vec[3 * n..range_comm_offset] {
+        *entry *= inv_wrho;
+    }
+    for entry in &mut public_vec[range_comm_offset..range_comm_offset + 128] {
+        *entry *= inv_y_r;
+    }
+    for entry in &mut public_vec[range_comm_offset + 128..range_comm_offset + 256] {
+        *entry *= inv_y_e;
+    }
+    for entry in &mut public_vec[range_comm_offset + 256..range_comm_offset + 384] {
+        *entry *= inv_y_vw;
+    }
+}
+
+fn combine_round_commitments(
+    comm_rev: RistrettoPoint,
+    comm_wrho: RistrettoPoint,
+    comm_y_r: RistrettoPoint,
+    comm_y_e: RistrettoPoint,
+    comm_y_vw: RistrettoPoint,
+    betas: &RoundCombinationScalars,
+) -> RistrettoPoint {
+    betas.beta_rev * comm_rev
+        + betas.beta_wrho * comm_wrho
+        + betas.beta_y_r * comm_y_r
+        + betas.beta_y_e * comm_y_e
+        + betas.beta_y_vw * comm_y_vw
+}
+
 // Generates a binary challenge matrix of n * 128 bits from the given transcript.
 pub fn generate_challenge_matrix(
     transcript: &mut impl Transcript,
@@ -864,32 +952,46 @@ impl<'a> ZeroKnowledgeProver<RlweRelationProofStatement<'a>, RlweRelationProofWi
             transcript,
         );
 
-        // Combine Private vector parts together
+        let round_combination_scalars = sample_round_combination_scalars(transcript)?;
+        scale_public_vec_for_round_combination(
+            &mut public_vec,
+            n,
+            range_comm_offset,
+            &round_combination_scalars,
+        );
+
+        // Combine private vector parts together, scaled by each round's combination scalar.
         let mut private_vec = vec![Scalar::from(0 as u64); range_comm_offset + 384];
         for i in 0..n {
-            private_vec[i] = scalar_r[i];
-            private_vec[i + n] = scalar_e[i];
-            private_vec[i + n + n] = scalar_v[i];
+            private_vec[i] = round_combination_scalars.beta_rev * scalar_r[i];
+            private_vec[i + n] = round_combination_scalars.beta_rev * scalar_e[i];
+            private_vec[i + n + n] = round_combination_scalars.beta_rev * scalar_v[i];
         }
         for i in 0..MAX_RHOS {
-            private_vec[i + n + n + n] = scalar_wrho_vec[i];
+            private_vec[i + n + n + n] = round_combination_scalars.beta_wrho * scalar_wrho_vec[i];
         }
         for i in 0..128 {
-            private_vec[i + range_comm_offset] = range_product_r.y[i];
-            private_vec[i + range_comm_offset + 128] = range_product_e.y[i];
-            private_vec[i + range_comm_offset + 256] = range_product_vw.y[i];
+            private_vec[i + range_comm_offset] =
+                round_combination_scalars.beta_y_r * range_product_r.y[i];
+            private_vec[i + range_comm_offset + 128] =
+                round_combination_scalars.beta_y_e * range_product_e.y[i];
+            private_vec[i + range_comm_offset + 256] =
+                round_combination_scalars.beta_y_vw * range_product_vw.y[i];
         }
 
-        let private_vec_comm = comm_rev
-            + comm_wrho
-            + range_product_r.comm_y
-            + range_product_e.comm_y
-            + range_product_vw.comm_y;
-        let blinding_factor = delta_rev
-            + delta_w
-            + range_product_r.delta_y
-            + range_product_e.delta_y
-            + range_product_vw.delta_y;
+        let private_vec_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            range_product_r.comm_y,
+            range_product_e.comm_y,
+            range_product_vw.comm_y,
+            &round_combination_scalars,
+        );
+        let blinding_factor = round_combination_scalars.beta_rev * delta_rev
+            + round_combination_scalars.beta_wrho * delta_w
+            + round_combination_scalars.beta_y_r * range_product_r.delta_y
+            + round_combination_scalars.beta_y_e * range_product_e.delta_y
+            + round_combination_scalars.beta_y_vw * range_product_vw.delta_y;
 
         // Set up linear product statement and prove it
         let lip_statement = LinearInnerProductProofStatement {
@@ -1037,7 +1139,22 @@ impl<'a> ZeroKnowledgeVerifier<RlweRelationProofStatement<'a>, RlweRelationProof
             transcript,
         );
 
-        let private_vec_comm = comm_rev + comm_wrho + comm_y_r + comm_y_e + comm_y_vw;
+        let round_combination_scalars = sample_round_combination_scalars(transcript)?;
+        scale_public_vec_for_round_combination(
+            &mut public_vec,
+            n,
+            range_comm_offset,
+            &round_combination_scalars,
+        );
+
+        let private_vec_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            comm_y_r,
+            comm_y_e,
+            comm_y_vw,
+            &round_combination_scalars,
+        );
 
         // Set up linear product statement and prove it
         let lip_statement = LinearInnerProductProofStatement {
@@ -2490,6 +2607,1184 @@ mod tests {
                 verifier_tx.challenge_outputs(b"rho")
             )?;
         }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_round_combination_scalars_sampled_after_phi_and_nonzero() -> googletest::Result<()> {
+        struct CannedTranscript {
+            responses: std::collections::VecDeque<Vec<u8>>,
+        }
+
+        impl Transcript for CannedTranscript {
+            fn append_message(&mut self, _label: &'static [u8], _message: &[u8]) {}
+
+            fn append_u64(&mut self, _label: &'static [u8], _message: u64) {}
+
+            fn challenge_bytes(&mut self, _label: &'static [u8], dest: &mut [u8]) {
+                if let Some(next) = self.responses.pop_front() {
+                    dest.copy_from_slice(&next);
+                } else {
+                    dest.fill(0);
+                }
+            }
+        }
+
+        // First draw yields Scalar::ZERO; resampling picks up the subsequent non-zero draw.
+        let mut nonzero_bytes = vec![0u8; 64];
+        nonzero_bytes[0] = 7;
+        let mut retrying_tx = CannedTranscript {
+            responses: std::collections::VecDeque::from([vec![0u8; 64], nonzero_bytes]),
+        };
+        let sampled = sample_nonzero_challenge_scalar(&mut retrying_tx, b"beta_wrho")?;
+        verify_eq!(sampled, Scalar::from(7u64))?;
+
+        // A transcript that only returns zeros fails cleanly instead of returning Scalar::ZERO.
+        let mut zero_tx = CannedTranscript { responses: std::collections::VecDeque::new() };
+        verify_true!(sample_nonzero_challenge_scalar(&mut zero_tx, b"beta_wrho").is_err())?;
+
+        // Verify that prove and verify squeeze all five 64-byte combination scalars after `phi`.
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        let a = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&[5, -8, 9, 17], n as u64, &moduli)?;
+        let r = read_small_rns_polynomial_from_buffer(&[1, 0, 1, -1], n as u64, &moduli)?;
+        let e = read_small_rns_polynomial_from_buffer(&[5, -9, 1, 12], n as u64, &moduli)?;
+        let v = read_small_rns_polynomial_from_buffer(&[-1, -1, 4, 0], n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let witness = RlweRelationProofWitness { r: &r, e: &e, v: &v };
+        let transcript_initializer = b"Rlwe Round Combination Transcript";
+
+        let prover = RlweRelationProverVerifier::new(b"42", n);
+        let verifier = RlweRelationProverVerifier::new(b"42", n);
+
+        let mut prover_tx = RecordingTranscript::new(transcript_initializer);
+        let proof = prover.prove(&statement, &witness, &mut prover_tx)?;
+
+        let mut verifier_tx = RecordingTranscript::new(transcript_initializer);
+        verifier.verify(&statement, &proof, &mut verifier_tx)?;
+
+        verify_eq!(prover_tx.events, verifier_tx.events)?;
+
+        let idx_phi = verifier_tx.first_index_of(true, b"phi").unwrap();
+        let idx_lip_dom_sep = verifier_tx.first_index_of(false, b"dom-sep").unwrap();
+        let labels = [
+            &b"beta_rev"[..],
+            &b"beta_wrho"[..],
+            &b"beta_y_r"[..],
+            &b"beta_y_e"[..],
+            &b"beta_y_vw"[..],
+        ];
+        let mut prev_idx = idx_phi;
+        let mut scalars = Vec::with_capacity(labels.len());
+        for label in labels {
+            let idx = verifier_tx.first_index_of(true, label).unwrap();
+            verify_lt!(prev_idx, idx)?;
+            verify_lt!(idx, idx_lip_dom_sep)?;
+            prev_idx = idx;
+
+            let draws = verifier_tx.challenge_outputs(label);
+            verify_eq!(draws.len(), 1)?;
+            verify_eq!(draws[0].len(), 64)?;
+            let buf: [u8; 64] = draws[0].as_slice().try_into().unwrap();
+            let s = Scalar::from_bytes_mod_order_wide(&buf);
+            verify_ne!(s, Scalar::ZERO)?;
+            verify_ne!(s, Scalar::ONE)?;
+            scalars.push(s);
+        }
+        // All five combination scalars must be pairwise distinct.
+        for i in 0..scalars.len() {
+            for j in (i + 1)..scalars.len() {
+                verify_ne!(scalars[i], scalars[j])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_scale_public_vec_for_round_combination_exact_slices() -> googletest::Result<()> {
+        let n = 4;
+        let range_comm_offset = 3 * n + MAX_RHOS;
+        let betas = RoundCombinationScalars {
+            beta_rev: Scalar::from(2u64),
+            beta_wrho: Scalar::from(3u64),
+            beta_y_r: Scalar::from(5u64),
+            beta_y_e: Scalar::from(7u64),
+            beta_y_vw: Scalar::from(11u64),
+        };
+        let mut public_vec = vec![Scalar::ONE; range_comm_offset + 384];
+        scale_public_vec_for_round_combination(&mut public_vec, n, range_comm_offset, &betas);
+
+        let inv_rev = betas.beta_rev.invert();
+        let inv_wrho = betas.beta_wrho.invert();
+        let inv_y_r = betas.beta_y_r.invert();
+        let inv_y_e = betas.beta_y_e.invert();
+        let inv_y_vw = betas.beta_y_vw.invert();
+
+        verify_eq!(public_vec[0..3 * n], vec![inv_rev; 3 * n][..])?;
+        verify_eq!(public_vec[3 * n..range_comm_offset], vec![inv_wrho; MAX_RHOS][..])?;
+        verify_eq!(public_vec[range_comm_offset..range_comm_offset + 128], vec![inv_y_r; 128][..])?;
+        verify_eq!(
+            public_vec[range_comm_offset + 128..range_comm_offset + 256],
+            vec![inv_y_e; 128][..]
+        )?;
+        verify_eq!(
+            public_vec[range_comm_offset + 256..range_comm_offset + 384],
+            vec![inv_y_vw; 128][..]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    #[allow(non_snake_case)]
+    fn test_rejects_cross_round_commitment_offset() -> googletest::Result<()> {
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        // Choose c = [1_000_000, 0, 0, 0], where e[0] = 1_000_000 exceeds bound_e = 16.
+        let a = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&[1_000_000, 0, 0, 0], n as u64, &moduli)?;
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let transcript_initializer = b"Rlwe Cross-Round Commitment Offset Test";
+
+        let prover = RlweRelationProverVerifier::new(b"42", n);
+        let verifier = RlweRelationProverVerifier::new(b"42", n);
+
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(&statement, n)?;
+        let a_unpacked = unpack_rns_polynomial(&statement.context, &a, n)?;
+        let c_unpacked = unpack_rns_polynomial(&statement.context, &c, n)?;
+        let range_comm_offset = 3 * n + MAX_RHOS;
+
+        let mut transcript = MerlinTranscript::new(transcript_initializer);
+        append_statement(&mut transcript, &statement, q, &a_unpacked, &c_unpacked);
+
+        // Commit to zero vectors in earlier rounds so generator slots for e[0] and y_e[0]
+        // are deferred until after rho, tau, R_e, and psi_e are fixed.
+        let delta_rev = Scalar::from(11u64);
+        let comm_rev =
+            prover.lip.commit_partial(&vec![Scalar::ZERO; 3 * n], delta_rev, 0, 3 * n)?;
+        transcript.append_message(b"witness commitment", &comm_rev.compress().to_bytes());
+
+        let rho_vec = sample_rhos(&mut transcript, q, samples_required);
+
+        let delta_w = Scalar::from(13u64);
+        let comm_wrho = prover.lip.commit_partial(
+            &vec![Scalar::ZERO; MAX_RHOS],
+            delta_w,
+            3 * n,
+            range_comm_offset,
+        )?;
+        transcript.append_message(b"w(rho) commitment", &comm_wrho.compress().to_bytes());
+
+        let (arho_vec, crho_vec, prho_vec) =
+            evaluate_public_polynomials(&rho_vec, &a_unpacked, &c_unpacked, n, q, samples_required);
+        let mut tau_buf = [0u8; 16];
+        transcript.challenge_bytes(b"tau", &mut tau_buf);
+        let tau = Scalar::from(u128::from_le_bytes(tau_buf));
+
+        let (mut public_vec, mut result) = create_public_vec(
+            &rho_vec,
+            &arho_vec,
+            &crho_vec,
+            &prho_vec,
+            tau,
+            q,
+            n,
+            samples_required,
+        );
+
+        let delta_y_r = Scalar::from(17u64);
+        let comm_y_r = prover.lip.commit_partial(
+            &vec![Scalar::ZERO; 128],
+            delta_y_r,
+            range_comm_offset,
+            range_comm_offset + 128,
+        )?;
+        let z_r = [Scalar::ZERO; 128];
+        let (R_r, psi_r) = generate_range_product_for_verification_and_verify_z_bound(
+            n,
+            statement.bound_r,
+            comm_y_r,
+            &z_r,
+            &mut transcript,
+            &RANGE_LABELS_R,
+        )?;
+
+        let delta_y_e = Scalar::from(19u64);
+        let comm_y_e = prover.lip.commit_partial(
+            &vec![Scalar::ZERO; 128],
+            delta_y_e,
+            range_comm_offset + 128,
+            range_comm_offset + 256,
+        )?;
+        let z_e = [Scalar::ZERO; 128];
+        let (R_e, psi_e) = generate_range_product_for_verification_and_verify_z_bound(
+            n,
+            statement.bound_e,
+            comm_y_e,
+            &z_e,
+            &mut transcript,
+            &RANGE_LABELS_E,
+        )?;
+
+        // Place e[0] and compensating y_e[0] in earlier-round generator slots inside comm_y_vw.
+        let e0 = Scalar::from(1_000_000u128);
+        verify_ne!(psi_e[0], Scalar::ZERO)?;
+        let y_e0 = -(R_e[0] * e0) * psi_e[0].invert();
+        let mut offset_vec = vec![Scalar::ZERO; range_comm_offset + 384];
+        offset_vec[n] = e0;
+        offset_vec[range_comm_offset + 128] = y_e0;
+
+        let delta_y_vw = Scalar::from(23u64);
+        let comm_y_vw = prover.lip.commit(&offset_vec, delta_y_vw)?.decompress().unwrap();
+        let z_vw = [Scalar::ZERO; 128];
+        let (R_vw, psi_vw) = generate_range_product_for_verification_and_verify_z_bound(
+            n + MAX_RHOS,
+            q * (n as u128),
+            comm_y_vw,
+            &z_vw,
+            &mut transcript,
+            &RANGE_LABELS_VW,
+        )?;
+
+        update_public_vec_for_range_proof(
+            &mut public_vec,
+            &mut result,
+            &R_r,
+            &R_e,
+            &R_vw,
+            &z_r,
+            &z_e,
+            &z_vw,
+            &psi_r,
+            &psi_e,
+            &psi_vw,
+            n,
+            range_comm_offset,
+            samples_required,
+            &mut transcript,
+        );
+
+        // Confirm that without per-round combination scalars, the direct commitment sum and
+        // inner product would match the statement.
+        verify_eq!(zk_linear_innerproduct::inner_product(&offset_vec, &public_vec), result)?;
+        let uncombined_comm = comm_rev + comm_wrho + comm_y_r + comm_y_e + comm_y_vw;
+        let uncombined_delta = delta_rev + delta_w + delta_y_r + delta_y_e + delta_y_vw;
+        verify_eq!(uncombined_comm.compress(), prover.lip.commit(&offset_vec, uncombined_delta)?)?;
+
+        // Under the verifier's random round combination, the combined commitment opens to
+        // `beta_y_vw * offset_vec`, whose inner product with the inverse-scaled `public_vec`
+        // no longer equals `result`.
+        let betas = sample_round_combination_scalars(&mut transcript)?;
+        scale_public_vec_for_round_combination(&mut public_vec, n, range_comm_offset, &betas);
+        let combined_comm =
+            combine_round_commitments(comm_rev, comm_wrho, comm_y_r, comm_y_e, comm_y_vw, &betas);
+        let combined_opening: Vec<Scalar> =
+            offset_vec.iter().map(|&entry| betas.beta_y_vw * entry).collect();
+        let combined_delta = betas.beta_rev * delta_rev
+            + betas.beta_wrho * delta_w
+            + betas.beta_y_r * delta_y_r
+            + betas.beta_y_e * delta_y_e
+            + betas.beta_y_vw * delta_y_vw;
+        verify_eq!(
+            combined_comm.compress(),
+            prover.lip.commit(&combined_opening, combined_delta)?
+        )?;
+        verify_ne!(zk_linear_innerproduct::inner_product(&combined_opening, &public_vec), result)?;
+
+        let lip_statement = LinearInnerProductProofStatement {
+            n: range_comm_offset + 3 * 128,
+            b: public_vec,
+            c: result,
+            comm_a: combined_comm.compress(),
+        };
+        let lip_witness =
+            LinearInnerProductProofWitness { a: combined_opening, delta_a: combined_delta };
+        let lip_proof = prover.lip.prove(&lip_statement, &lip_witness, &mut transcript)?;
+
+        let proof = RlweRelationProof {
+            comm_rev: comm_rev.compress(),
+            comm_wrho: comm_wrho.compress(),
+            comm_y_r: comm_y_r.compress(),
+            comm_y_e: comm_y_e.compress(),
+            comm_y_vw: comm_y_vw.compress(),
+            z_r: z_r.to_vec(),
+            z_e: z_e.to_vec(),
+            z_vw: z_vw.to_vec(),
+            lip_proof,
+        };
+
+        let mut verify_transcript = MerlinTranscript::new(transcript_initializer);
+        let verify_result = verifier.verify(&statement, &proof, &mut verify_transcript);
+        assert!(verify_result
+            .err()
+            .expect("Proof with cross-round commitment offset should be rejected.")
+            .message()
+            .contains("final check"));
+        Ok(())
+    }
+
+    #[gtest]
+    #[allow(non_snake_case)]
+    fn test_rejects_cross_round_smuggling_into_each_later_commitment() -> googletest::Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TargetRound {
+            Wrho,
+            YR,
+            YE,
+            YVw,
+        }
+
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        // Statement with valid witness r = 0, e = [1, 0, 0, 0], v = 0, wrho = 0, y_* = 0.
+        // Placing e[0] = 1 into any later round commitment instead of `comm_rev` would pass with
+        // unit combination weights, and must be rejected for every later round.
+        let a = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&[1, 0, 0, 0], n as u64, &moduli)?;
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let transcript_initializer = b"Rlwe Per-Round Smuggling Test";
+
+        let prover = RlweRelationProverVerifier::new(b"42", n);
+        let verifier = RlweRelationProverVerifier::new(b"42", n);
+
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(&statement, n)?;
+        let a_unpacked = unpack_rns_polynomial(&statement.context, &a, n)?;
+        let c_unpacked = unpack_rns_polynomial(&statement.context, &c, n)?;
+        let range_comm_offset = 3 * n + MAX_RHOS;
+
+        let mut smuggled_vec = vec![Scalar::ZERO; range_comm_offset + 384];
+        smuggled_vec[n] = Scalar::ONE;
+        let signed_e = [1i128, 0, 0, 0];
+        let half_loose_bound_e =
+            ((statement.bound_e * 2500 * (u128::isqrt(n as u128) + 1)) / 2) as i128;
+
+        for target in [TargetRound::Wrho, TargetRound::YR, TargetRound::YE, TargetRound::YVw] {
+            let mut transcript = MerlinTranscript::new(transcript_initializer);
+            append_statement(&mut transcript, &statement, q, &a_unpacked, &c_unpacked);
+
+            let delta_rev = Scalar::from(11u64);
+            let comm_rev =
+                prover.lip.commit_partial(&vec![Scalar::ZERO; 3 * n], delta_rev, 0, 3 * n)?;
+            transcript.append_message(b"witness commitment", &comm_rev.compress().to_bytes());
+
+            let rho_vec = sample_rhos(&mut transcript, q, samples_required);
+
+            let delta_w = Scalar::from(13u64);
+            let comm_wrho = if target == TargetRound::Wrho {
+                prover.lip.commit(&smuggled_vec, delta_w)?.decompress().unwrap()
+            } else {
+                prover.lip.commit_partial(
+                    &vec![Scalar::ZERO; MAX_RHOS],
+                    delta_w,
+                    3 * n,
+                    range_comm_offset,
+                )?
+            };
+            transcript.append_message(b"w(rho) commitment", &comm_wrho.compress().to_bytes());
+
+            let (arho_vec, crho_vec, prho_vec) = evaluate_public_polynomials(
+                &rho_vec,
+                &a_unpacked,
+                &c_unpacked,
+                n,
+                q,
+                samples_required,
+            );
+            let mut tau_buf = [0u8; 16];
+            transcript.challenge_bytes(b"tau", &mut tau_buf);
+            let tau = Scalar::from(u128::from_le_bytes(tau_buf));
+
+            let (mut public_vec, mut result) = create_public_vec(
+                &rho_vec,
+                &arho_vec,
+                &crho_vec,
+                &prho_vec,
+                tau,
+                q,
+                n,
+                samples_required,
+            );
+
+            let delta_y_r = Scalar::from(17u64);
+            let comm_y_r = if target == TargetRound::YR {
+                prover.lip.commit(&smuggled_vec, delta_y_r)?.decompress().unwrap()
+            } else {
+                prover.lip.commit_partial(
+                    &vec![Scalar::ZERO; 128],
+                    delta_y_r,
+                    range_comm_offset,
+                    range_comm_offset + 128,
+                )?
+            };
+            let z_r = [Scalar::ZERO; 128];
+            let (R_r, psi_r) = generate_range_product_for_verification_and_verify_z_bound(
+                n,
+                statement.bound_r,
+                comm_y_r,
+                &z_r,
+                &mut transcript,
+                &RANGE_LABELS_R,
+            )?;
+
+            let delta_y_e = Scalar::from(19u64);
+            let comm_y_e = if target == TargetRound::YE {
+                prover.lip.commit(&smuggled_vec, delta_y_e)?.decompress().unwrap()
+            } else {
+                prover.lip.commit_partial(
+                    &vec![Scalar::ZERO; 128],
+                    delta_y_e,
+                    range_comm_offset + 128,
+                    range_comm_offset + 256,
+                )?
+            };
+            transcript.append_message(RANGE_LABELS_E.comm_y, &comm_y_e.compress().to_bytes());
+            let R1_e = generate_challenge_matrix(&mut transcript, RANGE_LABELS_E.range_matrix, n);
+            let R2_e = generate_challenge_matrix(&mut transcript, RANGE_LABELS_E.range_matrix, n);
+            let z_e_i128 = try_matrices_and_compute_z(
+                &signed_e,
+                &R1_e,
+                &R2_e,
+                &[0i128; 128],
+                half_loose_bound_e,
+            )?;
+            let z_e: [Scalar; 128] = z_e_i128
+                .into_iter()
+                .map(|z| {
+                    Scalar::from((z + half_loose_bound_e) as u128)
+                        - Scalar::from(half_loose_bound_e as u128)
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            append_scalar_slice(&mut transcript, RANGE_LABELS_E.z, &z_e);
+            let (R_e, psi_e) =
+                flatten_challenge_matrix(&mut transcript, R1_e, R2_e, RANGE_LABELS_E.psi)?;
+
+            let delta_y_vw = Scalar::from(23u64);
+            let comm_y_vw = if target == TargetRound::YVw {
+                prover.lip.commit(&smuggled_vec, delta_y_vw)?.decompress().unwrap()
+            } else {
+                prover.lip.commit_partial(
+                    &vec![Scalar::ZERO; 128],
+                    delta_y_vw,
+                    range_comm_offset + 256,
+                    range_comm_offset + 384,
+                )?
+            };
+            let z_vw = [Scalar::ZERO; 128];
+            let (R_vw, psi_vw) = generate_range_product_for_verification_and_verify_z_bound(
+                n + MAX_RHOS,
+                q * (n as u128),
+                comm_y_vw,
+                &z_vw,
+                &mut transcript,
+                &RANGE_LABELS_VW,
+            )?;
+
+            update_public_vec_for_range_proof(
+                &mut public_vec,
+                &mut result,
+                &R_r,
+                &R_e,
+                &R_vw,
+                &z_r,
+                &z_e,
+                &z_vw,
+                &psi_r,
+                &psi_e,
+                &psi_vw,
+                n,
+                range_comm_offset,
+                samples_required,
+                &mut transcript,
+            );
+
+            // Without round combination weights, the smuggled vector satisfies the inner product.
+            verify_eq!(zk_linear_innerproduct::inner_product(&smuggled_vec, &public_vec), result)?;
+
+            let betas = sample_round_combination_scalars(&mut transcript)?;
+            let target_beta = match target {
+                TargetRound::Wrho => betas.beta_wrho,
+                TargetRound::YR => betas.beta_y_r,
+                TargetRound::YE => betas.beta_y_e,
+                TargetRound::YVw => betas.beta_y_vw,
+            };
+            scale_public_vec_for_round_combination(&mut public_vec, n, range_comm_offset, &betas);
+            let combined_comm = combine_round_commitments(
+                comm_rev, comm_wrho, comm_y_r, comm_y_e, comm_y_vw, &betas,
+            );
+            let combined_opening: Vec<Scalar> =
+                smuggled_vec.iter().map(|&entry| target_beta * entry).collect();
+            let combined_delta = betas.beta_rev * delta_rev
+                + betas.beta_wrho * delta_w
+                + betas.beta_y_r * delta_y_r
+                + betas.beta_y_e * delta_y_e
+                + betas.beta_y_vw * delta_y_vw;
+            verify_eq!(
+                combined_comm.compress(),
+                prover.lip.commit(&combined_opening, combined_delta)?
+            )?;
+            verify_ne!(
+                zk_linear_innerproduct::inner_product(&combined_opening, &public_vec),
+                result
+            )?;
+
+            let lip_statement = LinearInnerProductProofStatement {
+                n: range_comm_offset + 3 * 128,
+                b: public_vec,
+                c: result,
+                comm_a: combined_comm.compress(),
+            };
+            let lip_witness =
+                LinearInnerProductProofWitness { a: combined_opening, delta_a: combined_delta };
+            let lip_proof = prover.lip.prove(&lip_statement, &lip_witness, &mut transcript)?;
+
+            let proof = RlweRelationProof {
+                comm_rev: comm_rev.compress(),
+                comm_wrho: comm_wrho.compress(),
+                comm_y_r: comm_y_r.compress(),
+                comm_y_e: comm_y_e.compress(),
+                comm_y_vw: comm_y_vw.compress(),
+                z_r: z_r.to_vec(),
+                z_e: z_e.to_vec(),
+                z_vw: z_vw.to_vec(),
+                lip_proof,
+            };
+
+            let mut verify_transcript = MerlinTranscript::new(transcript_initializer);
+            let verify_result = verifier.verify(&statement, &proof, &mut verify_transcript);
+            assert!(verify_result
+                .err()
+                .expect("Cross-round smuggling into later commitment should be rejected.")
+                .message()
+                .contains("final check"));
+        }
+        Ok(())
+    }
+
+    fn build_scaled_witness_and_blinding(
+        n: usize,
+        range_comm_offset: usize,
+        scalar_r: &[Scalar],
+        scalar_e: &[Scalar],
+        scalar_v: &[Scalar],
+        scalar_wrho: &[Scalar],
+        y_r: &[Scalar],
+        y_e: &[Scalar],
+        y_vw: &[Scalar],
+        deltas: [Scalar; 5],
+        betas: &RoundCombinationScalars,
+    ) -> (Vec<Scalar>, Scalar) {
+        let mut private_vec = vec![Scalar::ZERO; range_comm_offset + 384];
+        for i in 0..n {
+            private_vec[i] = betas.beta_rev * scalar_r[i];
+            private_vec[i + n] = betas.beta_rev * scalar_e[i];
+            private_vec[i + 2 * n] = betas.beta_rev * scalar_v[i];
+        }
+        for i in 0..MAX_RHOS {
+            private_vec[3 * n + i] = betas.beta_wrho * scalar_wrho[i];
+        }
+        for i in 0..128 {
+            private_vec[range_comm_offset + i] = betas.beta_y_r * y_r[i];
+            private_vec[range_comm_offset + 128 + i] = betas.beta_y_e * y_e[i];
+            private_vec[range_comm_offset + 256 + i] = betas.beta_y_vw * y_vw[i];
+        }
+        let blinding = betas.beta_rev * deltas[0]
+            + betas.beta_wrho * deltas[1]
+            + betas.beta_y_r * deltas[2]
+            + betas.beta_y_e * deltas[3]
+            + betas.beta_y_vw * deltas[4];
+        (private_vec, blinding)
+    }
+
+    #[gtest]
+    #[allow(non_snake_case)]
+    fn test_rejects_f_generator_injection_in_comm_rev() -> googletest::Result<()> {
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        let seed: &[u8] = b"42";
+        let generator_f = RistrettoPoint::hash_from_bytes::<Sha3_512>(&[seed, b"F"].concat());
+        let prover = RlweRelationProverVerifier::new(seed, n);
+        let verifier = RlweRelationProverVerifier::new(seed, n);
+        let range_comm_offset = 3 * n + MAX_RHOS;
+
+        // Constant-term collision (`1` vs `alpha_0`) when `beta_rev = 1`:
+        // With `a = c = [1, 2, 3, 4]`, `r = [1, 0, 0, 0]`, `e = v = 0`, the honest wraparound
+        // vector is `wrho = 0`. Adding `alpha_0 * F` (`alpha_0 = q`) to `comm_rev` while shifting
+        // `w_0` to `-1` would pass `lip.verify` if `comm_rev` were unscaled, and must be rejected
+        // under random `beta_rev`.
+        let a = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let r = read_small_rns_polynomial_from_buffer(&[1, 0, 0, 0], n as u64, &moduli)?;
+        let e = read_small_rns_polynomial_from_buffer(&[0, 0, 0, 0], n as u64, &moduli)?;
+        let v = read_small_rns_polynomial_from_buffer(&[0, 0, 0, 0], n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let transcript_initializer = b"Rlwe F-Generator Injection CommRev";
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(&statement, n)?;
+        let a_unpacked = unpack_rns_polynomial(&statement.context, &a, n)?;
+        let c_unpacked = unpack_rns_polynomial(&statement.context, &c, n)?;
+        let r_unpacked = unpack_rns_polynomial(&statement.context, &r, n)?;
+        let e_unpacked = unpack_rns_polynomial(&statement.context, &e, n)?;
+        let v_unpacked = unpack_rns_polynomial(&statement.context, &v, n)?;
+
+        let mut transcript = MerlinTranscript::new(transcript_initializer);
+        append_statement(&mut transcript, &statement, q, &a_unpacked, &c_unpacked);
+
+        let scalar_r = scalar_vec_from_u128_vec(&r_unpacked, q);
+        let scalar_e = scalar_vec_from_u128_vec(&e_unpacked, q);
+        let scalar_v = scalar_vec_from_u128_vec(&v_unpacked, q);
+        let delta_rev = Scalar::from(11u64);
+        let alpha_0 = Scalar::from(q);
+        let comm_rev = prover.lip.commit_partial(&scalar_r, delta_rev, 0, n)?
+            + prover.lip.commit_partial(&scalar_e, Scalar::ZERO, n, 2 * n)?
+            + prover.lip.commit_partial(&scalar_v, Scalar::ZERO, 2 * n, 3 * n)?
+            + alpha_0 * generator_f;
+        transcript.append_message(b"witness commitment", &comm_rev.compress().to_bytes());
+
+        let rho_vec = sample_rhos(&mut transcript, q, samples_required);
+        let (arho_vec, crho_vec, prho_vec) =
+            evaluate_public_polynomials(&rho_vec, &a_unpacked, &c_unpacked, n, q, samples_required);
+        let signed_r = i128_vec_from_u128_vec(&r_unpacked, q);
+        let signed_e = i128_vec_from_u128_vec(&e_unpacked, q);
+        let signed_v = i128_vec_from_u128_vec(&v_unpacked, q);
+
+        // Shift `w_0` from 0 to -1, adding `+q = alpha_0` to `<witness, public_vec>` since
+        // `public_vec[3 * n] = -q * tau^0 = -q`.
+        let mut wrho_vec = vec![0i128; MAX_RHOS];
+        wrho_vec[0] = -1;
+        let mut scalar_wrho_vec = vec![Scalar::ZERO; MAX_RHOS];
+        scalar_wrho_vec[0] = -Scalar::ONE;
+        let delta_w = Scalar::from(13u64);
+        let comm_wrho =
+            prover.lip.commit_partial(&scalar_wrho_vec, delta_w, 3 * n, range_comm_offset)?;
+        transcript.append_message(b"w(rho) commitment", &comm_wrho.compress().to_bytes());
+
+        let mut tau_buf = [0u8; 16];
+        transcript.challenge_bytes(b"tau", &mut tau_buf);
+        let tau = Scalar::from(u128::from_le_bytes(tau_buf));
+        let (mut public_vec, mut result) = create_public_vec(
+            &rho_vec,
+            &arho_vec,
+            &crho_vec,
+            &prho_vec,
+            tau,
+            q,
+            n,
+            samples_required,
+        );
+
+        let mut signed_vw = signed_v;
+        signed_vw.extend(&wrho_vec);
+
+        let range_product_r = generate_range_product(
+            &signed_r,
+            statement.bound_r,
+            &prover.lip,
+            range_comm_offset,
+            &mut transcript,
+            &RANGE_LABELS_R,
+        )?;
+        let range_product_e = generate_range_product(
+            &signed_e,
+            statement.bound_e,
+            &prover.lip,
+            range_comm_offset + 128,
+            &mut transcript,
+            &RANGE_LABELS_E,
+        )?;
+        let range_product_vw = generate_range_product(
+            &signed_vw,
+            q * (n as u128),
+            &prover.lip,
+            range_comm_offset + 256,
+            &mut transcript,
+            &RANGE_LABELS_VW,
+        )?;
+
+        update_public_vec_for_range_proof(
+            &mut public_vec,
+            &mut result,
+            &range_product_r.R,
+            &range_product_e.R,
+            &range_product_vw.R,
+            &range_product_r.z,
+            &range_product_e.z,
+            &range_product_vw.z,
+            &range_product_r.psi,
+            &range_product_e.psi,
+            &range_product_vw.psi,
+            n,
+            range_comm_offset,
+            samples_required,
+            &mut transcript,
+        );
+
+        let betas = sample_round_combination_scalars(&mut transcript)?;
+        let deltas = [
+            delta_rev,
+            delta_w,
+            range_product_r.delta_y,
+            range_product_e.delta_y,
+            range_product_vw.delta_y,
+        ];
+
+        // Confirm the attack WOULD pass `lip.verify` if `beta_rev` were fixed to 1.
+        let unscaled_rev_betas = RoundCombinationScalars { beta_rev: Scalar::ONE, ..betas };
+        let mut unscaled_rev_public_vec = public_vec.clone();
+        scale_public_vec_for_round_combination(
+            &mut unscaled_rev_public_vec,
+            n,
+            range_comm_offset,
+            &unscaled_rev_betas,
+        );
+        let (unscaled_rev_private_vec, unscaled_rev_delta) = build_scaled_witness_and_blinding(
+            n,
+            range_comm_offset,
+            &scalar_r,
+            &scalar_e,
+            &scalar_v,
+            &scalar_wrho_vec,
+            &range_product_r.y,
+            &range_product_e.y,
+            &range_product_vw.y,
+            deltas,
+            &unscaled_rev_betas,
+        );
+        let unscaled_rev_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            range_product_r.comm_y,
+            range_product_e.comm_y,
+            range_product_vw.comm_y,
+            &unscaled_rev_betas,
+        );
+        verify_eq!(
+            zk_linear_innerproduct::inner_product(
+                &unscaled_rev_private_vec,
+                &unscaled_rev_public_vec,
+            ),
+            result + alpha_0
+        )?;
+        let unscaled_rev_statement = LinearInnerProductProofStatement {
+            n: range_comm_offset + 384,
+            b: unscaled_rev_public_vec,
+            c: result,
+            comm_a: unscaled_rev_comm.compress(),
+        };
+        let mut unscaled_prove_tx = transcript.clone();
+        let mut unscaled_verify_tx = transcript.clone();
+        let unscaled_lip_proof = prover.lip.prove(
+            &unscaled_rev_statement,
+            &LinearInnerProductProofWitness {
+                a: unscaled_rev_private_vec,
+                delta_a: unscaled_rev_delta,
+            },
+            &mut unscaled_prove_tx,
+        )?;
+        verifier.lip.verify(
+            &unscaled_rev_statement,
+            &unscaled_lip_proof,
+            &mut unscaled_verify_tx,
+        )?;
+
+        // Under the real 5-scalar combination, `beta_rev * alpha_0 != alpha_0`, so the verifier
+        // rejects the proof.
+        scale_public_vec_for_round_combination(&mut public_vec, n, range_comm_offset, &betas);
+        let (private_vec, combined_delta) = build_scaled_witness_and_blinding(
+            n,
+            range_comm_offset,
+            &scalar_r,
+            &scalar_e,
+            &scalar_v,
+            &scalar_wrho_vec,
+            &range_product_r.y,
+            &range_product_e.y,
+            &range_product_vw.y,
+            deltas,
+            &betas,
+        );
+        let combined_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            range_product_r.comm_y,
+            range_product_e.comm_y,
+            range_product_vw.comm_y,
+            &betas,
+        );
+        verify_ne!(
+            zk_linear_innerproduct::inner_product(&private_vec, &public_vec),
+            result + betas.beta_rev * alpha_0
+        )?;
+
+        let lip_proof = prover.lip.prove(
+            &LinearInnerProductProofStatement {
+                n: range_comm_offset + 384,
+                b: public_vec,
+                c: result,
+                comm_a: combined_comm.compress(),
+            },
+            &LinearInnerProductProofWitness { a: private_vec, delta_a: combined_delta },
+            &mut transcript,
+        )?;
+        let proof = RlweRelationProof {
+            comm_rev: comm_rev.compress(),
+            comm_wrho: comm_wrho.compress(),
+            comm_y_r: range_product_r.comm_y.compress(),
+            comm_y_e: range_product_e.comm_y.compress(),
+            comm_y_vw: range_product_vw.comm_y.compress(),
+            z_r: range_product_r.z,
+            z_e: range_product_e.z,
+            z_vw: range_product_vw.z,
+            lip_proof,
+        };
+
+        let mut verify_transcript = MerlinTranscript::new(transcript_initializer);
+        let verify_result = verifier.verify(&statement, &proof, &mut verify_transcript);
+        assert!(verify_result
+            .err()
+            .expect("Proof with F-generator injection in comm_rev should be rejected.")
+            .message()
+            .contains("final check"));
+        Ok(())
+    }
+
+    #[gtest]
+    #[allow(non_snake_case)]
+    fn test_rejects_f_generator_injection_in_comm_y_vw() -> googletest::Result<()> {
+        let qvec = vec![1000_000_009];
+        let seed_wrapper = generate_seed()?;
+        let ahe_parameters = create_public_parameters(2, 54001, &qvec, 1, 1.0, 1.0, &seed_wrapper)?;
+        let context = get_rns_context_ref(&ahe_parameters);
+        let n = 4;
+        let moduli = get_moduli(&ahe_parameters);
+
+        let seed: &[u8] = b"42";
+        let generator_f = RistrettoPoint::hash_from_bytes::<Sha3_512>(&[seed, b"F"].concat());
+        let prover = RlweRelationProverVerifier::new(seed, n);
+        let verifier = RlweRelationProverVerifier::new(seed, n);
+        let range_comm_offset = 3 * n + MAX_RHOS;
+
+        // Linear-term collision (`beta_y_vw / 1` vs `beta_y_vw * alpha_4`) when `beta_rev = 1`:
+        // Adding `<u_r, G[0..n]> + alpha_4 * F` (with `<u_r, R_r> = 0` and
+        // `alpha_4 = <u_r, b_{0,r}^{(0)}>`) to `comm_y_vw` would pass verification with
+        // probability 1 if `comm_rev` were unscaled, and must be rejected under random `beta_rev`.
+        let a = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let c = read_small_rns_polynomial_from_buffer(&[1, 2, 3, 4], n as u64, &moduli)?;
+        let r = read_small_rns_polynomial_from_buffer(&[1, 0, 0, 0], n as u64, &moduli)?;
+        let e = read_small_rns_polynomial_from_buffer(&[0, 0, 0, 0], n as u64, &moduli)?;
+        let v = read_small_rns_polynomial_from_buffer(&[0, 0, 0, 0], n as u64, &moduli)?;
+
+        let statement = RlweRelationProofStatement {
+            n,
+            context,
+            a: &a,
+            flip_a: false,
+            c: &c,
+            bound_e: 16,
+            bound_r: 1,
+        };
+        let transcript_initializer = b"Rlwe F-Generator Injection CommYVw";
+        let ValidatedStatementParams { q, samples_required } =
+            check_statement_can_be_handled(&statement, n)?;
+        let a_unpacked = unpack_rns_polynomial(&statement.context, &a, n)?;
+        let c_unpacked = unpack_rns_polynomial(&statement.context, &c, n)?;
+        let r_unpacked = unpack_rns_polynomial(&statement.context, &r, n)?;
+        let e_unpacked = unpack_rns_polynomial(&statement.context, &e, n)?;
+        let v_unpacked = unpack_rns_polynomial(&statement.context, &v, n)?;
+
+        let mut transcript = MerlinTranscript::new(transcript_initializer);
+        append_statement(&mut transcript, &statement, q, &a_unpacked, &c_unpacked);
+
+        let scalar_r = scalar_vec_from_u128_vec(&r_unpacked, q);
+        let scalar_e = scalar_vec_from_u128_vec(&e_unpacked, q);
+        let scalar_v = scalar_vec_from_u128_vec(&v_unpacked, q);
+        let scalar_wrho_vec = vec![Scalar::ZERO; MAX_RHOS];
+        let zero_y_vw = vec![Scalar::ZERO; 128];
+        let delta_rev = Scalar::from(11u64);
+        let comm_rev = prover.lip.commit_partial(&scalar_r, delta_rev, 0, n)?
+            + prover.lip.commit_partial(&scalar_e, Scalar::ZERO, n, 2 * n)?
+            + prover.lip.commit_partial(&scalar_v, Scalar::ZERO, 2 * n, 3 * n)?;
+        transcript.append_message(b"witness commitment", &comm_rev.compress().to_bytes());
+
+        let rho_vec = sample_rhos(&mut transcript, q, samples_required);
+        let (arho_vec, crho_vec, prho_vec) =
+            evaluate_public_polynomials(&rho_vec, &a_unpacked, &c_unpacked, n, q, samples_required);
+        let signed_r = i128_vec_from_u128_vec(&r_unpacked, q);
+        let signed_e = i128_vec_from_u128_vec(&e_unpacked, q);
+
+        let delta_w = Scalar::from(13u64);
+        let comm_wrho =
+            prover.lip.commit_partial(&scalar_wrho_vec, delta_w, 3 * n, range_comm_offset)?;
+        transcript.append_message(b"w(rho) commitment", &comm_wrho.compress().to_bytes());
+
+        let mut tau_buf = [0u8; 16];
+        transcript.challenge_bytes(b"tau", &mut tau_buf);
+        let tau = Scalar::from(u128::from_le_bytes(tau_buf));
+        let (mut public_vec, mut result) = create_public_vec(
+            &rho_vec,
+            &arho_vec,
+            &crho_vec,
+            &prho_vec,
+            tau,
+            q,
+            n,
+            samples_required,
+        );
+        // Save the `phi^0` slice of `public_vec[0..n]` before range terms are folded in.
+        let b0_r = public_vec[0..n].to_vec();
+
+        let range_product_r = generate_range_product(
+            &signed_r,
+            statement.bound_r,
+            &prover.lip,
+            range_comm_offset,
+            &mut transcript,
+            &RANGE_LABELS_R,
+        )?;
+        let range_product_e = generate_range_product(
+            &signed_e,
+            statement.bound_e,
+            &prover.lip,
+            range_comm_offset + 128,
+            &mut transcript,
+            &RANGE_LABELS_E,
+        )?;
+
+        // Pick a non-zero `u_r` orthogonal to `R_r` with non-zero `<u_r, b0_r>`.
+        let mut u_r = vec![Scalar::ZERO; n];
+        let mut alpha_4 = Scalar::ZERO;
+        'find_u: for i in 0..n {
+            for j in (i + 1)..n {
+                let mut candidate = vec![Scalar::ZERO; n];
+                candidate[i] = range_product_r.R[j];
+                candidate[j] = -range_product_r.R[i];
+                let dot = zk_linear_innerproduct::inner_product(&candidate, &b0_r);
+                if dot != Scalar::ZERO {
+                    u_r = candidate;
+                    alpha_4 = dot;
+                    break 'find_u;
+                }
+            }
+        }
+        verify_eq!(zk_linear_innerproduct::inner_product(&u_r, &range_product_r.R), Scalar::ZERO)?;
+        verify_ne!(alpha_4, Scalar::ZERO)?;
+
+        // Since `v = 0` and `wrho = 0`, `y_vw = 0` and `z_vw = 0` satisfy the vw range check.
+        // Inject `<u_r, G[0..n]> + alpha_4 * F` into `comm_y_vw`.
+        let delta_y_vw = Scalar::from(23u64);
+        let comm_y_vw = prover.lip.commit_partial(&u_r, delta_y_vw, 0, n)? + alpha_4 * generator_f;
+        let z_vw = [Scalar::ZERO; 128];
+        let (R_vw, psi_vw) = generate_range_product_for_verification_and_verify_z_bound(
+            n + MAX_RHOS,
+            q * (n as u128),
+            comm_y_vw,
+            &z_vw,
+            &mut transcript,
+            &RANGE_LABELS_VW,
+        )?;
+
+        update_public_vec_for_range_proof(
+            &mut public_vec,
+            &mut result,
+            &range_product_r.R,
+            &range_product_e.R,
+            &R_vw,
+            &range_product_r.z,
+            &range_product_e.z,
+            &z_vw,
+            &range_product_r.psi,
+            &range_product_e.psi,
+            &psi_vw,
+            n,
+            range_comm_offset,
+            samples_required,
+            &mut transcript,
+        );
+
+        let betas = sample_round_combination_scalars(&mut transcript)?;
+        let deltas =
+            [delta_rev, delta_w, range_product_r.delta_y, range_product_e.delta_y, delta_y_vw];
+
+        // Confirm the attack WOULD pass `lip.verify` with probability 1 if `beta_rev = 1`.
+        let unscaled_rev_betas = RoundCombinationScalars { beta_rev: Scalar::ONE, ..betas };
+        let mut unscaled_rev_public_vec = public_vec.clone();
+        scale_public_vec_for_round_combination(
+            &mut unscaled_rev_public_vec,
+            n,
+            range_comm_offset,
+            &unscaled_rev_betas,
+        );
+        let (mut unscaled_rev_private_vec, unscaled_rev_delta) = build_scaled_witness_and_blinding(
+            n,
+            range_comm_offset,
+            &scalar_r,
+            &scalar_e,
+            &scalar_v,
+            &scalar_wrho_vec,
+            &range_product_r.y,
+            &range_product_e.y,
+            &zero_y_vw,
+            deltas,
+            &unscaled_rev_betas,
+        );
+        for i in 0..n {
+            unscaled_rev_private_vec[i] += betas.beta_y_vw * u_r[i];
+        }
+        let unscaled_rev_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            range_product_r.comm_y,
+            range_product_e.comm_y,
+            comm_y_vw,
+            &unscaled_rev_betas,
+        );
+        verify_eq!(
+            zk_linear_innerproduct::inner_product(
+                &unscaled_rev_private_vec,
+                &unscaled_rev_public_vec,
+            ),
+            result + betas.beta_y_vw * alpha_4
+        )?;
+        let unscaled_rev_statement = LinearInnerProductProofStatement {
+            n: range_comm_offset + 384,
+            b: unscaled_rev_public_vec,
+            c: result,
+            comm_a: unscaled_rev_comm.compress(),
+        };
+        let mut unscaled_prove_tx = transcript.clone();
+        let mut unscaled_verify_tx = transcript.clone();
+        let unscaled_lip_proof = prover.lip.prove(
+            &unscaled_rev_statement,
+            &LinearInnerProductProofWitness {
+                a: unscaled_rev_private_vec,
+                delta_a: unscaled_rev_delta,
+            },
+            &mut unscaled_prove_tx,
+        )?;
+        verifier.lip.verify(
+            &unscaled_rev_statement,
+            &unscaled_lip_proof,
+            &mut unscaled_verify_tx,
+        )?;
+
+        // Under the real 5-scalar combination, `(beta_y_vw / beta_rev) * alpha_4 !=
+        // beta_y_vw * alpha_4`, so the verifier rejects the proof.
+        scale_public_vec_for_round_combination(&mut public_vec, n, range_comm_offset, &betas);
+        let (mut private_vec, combined_delta) = build_scaled_witness_and_blinding(
+            n,
+            range_comm_offset,
+            &scalar_r,
+            &scalar_e,
+            &scalar_v,
+            &scalar_wrho_vec,
+            &range_product_r.y,
+            &range_product_e.y,
+            &zero_y_vw,
+            deltas,
+            &betas,
+        );
+        for i in 0..n {
+            private_vec[i] += betas.beta_y_vw * u_r[i];
+        }
+        let combined_comm = combine_round_commitments(
+            comm_rev,
+            comm_wrho,
+            range_product_r.comm_y,
+            range_product_e.comm_y,
+            comm_y_vw,
+            &betas,
+        );
+        verify_ne!(
+            zk_linear_innerproduct::inner_product(&private_vec, &public_vec),
+            result + betas.beta_y_vw * alpha_4
+        )?;
+
+        let lip_proof = prover.lip.prove(
+            &LinearInnerProductProofStatement {
+                n: range_comm_offset + 384,
+                b: public_vec,
+                c: result,
+                comm_a: combined_comm.compress(),
+            },
+            &LinearInnerProductProofWitness { a: private_vec, delta_a: combined_delta },
+            &mut transcript,
+        )?;
+        let proof = RlweRelationProof {
+            comm_rev: comm_rev.compress(),
+            comm_wrho: comm_wrho.compress(),
+            comm_y_r: range_product_r.comm_y.compress(),
+            comm_y_e: range_product_e.comm_y.compress(),
+            comm_y_vw: comm_y_vw.compress(),
+            z_r: range_product_r.z,
+            z_e: range_product_e.z,
+            z_vw: z_vw.to_vec(),
+            lip_proof,
+        };
+
+        let mut verify_transcript = MerlinTranscript::new(transcript_initializer);
+        let verify_result = verifier.verify(&statement, &proof, &mut verify_transcript);
+        assert!(verify_result
+            .err()
+            .expect("Proof with F-generator injection in comm_y_vw should be rejected.")
+            .message()
+            .contains("final check"));
         Ok(())
     }
 }
