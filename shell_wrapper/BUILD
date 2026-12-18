@@ -284,6 +284,7 @@ cc_library(
         ":shell_types_cc",
         ":shell_types_cxx/include",
         ":single_thread_hkdf_cc",
+        "@abseil-cpp//absl/numeric:int128",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
