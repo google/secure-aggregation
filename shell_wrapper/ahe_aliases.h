@@ -17,6 +17,7 @@
 #ifndef SECURE_AGGREGATION_SHELL_WRAPPER_AHE_ALIASES_H_
 #define SECURE_AGGREGATION_SHELL_WRAPPER_AHE_ALIASES_H_
 
+#include "absl/numeric/int128.h"
 #include "shell_encryption/multi_party/public_parameter.h"
 #include "shell_encryption/rns/coefficient_encoder.h"
 #include "shell_encryption/rns/rns_error_params.h"
@@ -32,8 +33,8 @@ using ConstModularIntCoefficientEncoder =
 
 using ConstModularIntRnsErrorParams =
     const rlwe::RnsErrorParams<secure_aggregation::ModularInt>;
-using IntegerDiscreteGaussianSampler =
-    rlwe::DiscreteGaussianSampler<secure_aggregation::Integer>;
+using Uint128DiscreteGaussianSampler =
+    rlwe::DiscreteGaussianSampler<absl::uint128>;
 
 using ConstRnsContext = const RnsContext;
 }  // namespace secure_aggregation

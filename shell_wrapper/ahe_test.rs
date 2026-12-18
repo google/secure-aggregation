@@ -409,3 +409,74 @@ fn get_main_prime_moduli_rejects_empty_context() {
         err(status_is(StatusErrorCode::INVALID_ARGUMENT))
     );
 }
+
+#[gtest]
+fn create_public_parameters_rejects_invalid_flooding_parameters() -> Result<()> {
+    let public_seed = single_thread_hkdf::generate_seed()?;
+    // `s_base_flood` below sqrt(2) * kSmoothingParameter when `s_flood > s_base_flood`.
+    expect_that!(
+        create_public_parameters(
+            LOG_N,
+            T,
+            &QS,
+            PUBLIC_KEY_VARIANCE,
+            /*s_base_flood=*/ 3.0,
+            S_FLOOD,
+            &public_seed,
+        )
+        .map(|_| ()),
+        err(status_is(StatusErrorCode::INVALID_ARGUMENT))
+    );
+    // `s_flood` smaller than `s_base_flood`.
+    expect_that!(
+        create_public_parameters(
+            LOG_N,
+            T,
+            &QS,
+            PUBLIC_KEY_VARIANCE,
+            S_BASE,
+            /*s_flood=*/ S_BASE / 2.0,
+            &public_seed,
+        )
+        .map(|_| ()),
+        err(status_is(StatusErrorCode::INVALID_ARGUMENT))
+    );
+    // Non-finite `s_flood` or non-positive `s_base_flood`.
+    expect_that!(
+        create_public_parameters(
+            LOG_N,
+            T,
+            &QS,
+            PUBLIC_KEY_VARIANCE,
+            S_BASE,
+            /*s_flood=*/ f64::NAN,
+            &public_seed,
+        )
+        .map(|_| ()),
+        err(status_is(StatusErrorCode::INVALID_ARGUMENT))
+    );
+    expect_that!(
+        create_public_parameters(
+            LOG_N,
+            T,
+            &QS,
+            PUBLIC_KEY_VARIANCE,
+            /*s_base_flood=*/ 0.0,
+            S_FLOOD,
+            &public_seed,
+        )
+        .map(|_| ()),
+        err(status_is(StatusErrorCode::INVALID_ARGUMENT))
+    );
+    // Equal small base and flooding parameters succeed without generic convolution.
+    let _ = create_public_parameters(
+        LOG_N,
+        T,
+        &QS,
+        PUBLIC_KEY_VARIANCE,
+        /*s_base_flood=*/ 1.0,
+        /*s_flood=*/ 1.0,
+        &public_seed,
+    )?;
+    Ok(())
+}

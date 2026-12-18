@@ -31,7 +31,7 @@ mod ffi {
         rns_context: UniquePtr<ConstRnsContext>,
         encoder: UniquePtr<ConstModularIntCoefficientEncoder>,
         error_params: UniquePtr<ConstModularIntRnsErrorParams>,
-        dg_sampler_flood: UniquePtr<IntegerDiscreteGaussianSampler>,
+        dg_sampler_flood: UniquePtr<Uint128DiscreteGaussianSampler>,
         s_flood: f64,
     }
 
@@ -50,7 +50,7 @@ mod ffi {
         type ConstModularIntPublicParameter;
         type ConstModularIntCoefficientEncoder;
         type ConstModularIntRnsErrorParams;
-        type IntegerDiscreteGaussianSampler;
+        type Uint128DiscreteGaussianSampler;
         type ConstRnsContext;
         type RnsContext = shell_types::ffi::RnsContext;
 
