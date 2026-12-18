@@ -84,6 +84,7 @@ cc_test(
         "@googletest//:gtest_main",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@shell-encryption//shell_encryption/rns:rns_serialization_cc_proto",
         "//ffi_utils:status_matchers",
         "//willow/input_encoding:codec",
         "//willow/proto/shell:shell_ciphertexts_cc_proto",
@@ -127,6 +128,18 @@ rust_library(
         "//willow/protocol:default_verifier",
         "//willow/protocol:verifier_traits",
         ":proto_serialization_traits",
+    ],
+)
+
+rust_test(
+    name = "server_accumulator_rust_test",
+    crate = ":server_accumulator_rust",
+    deps = [
+        ":server_accumulator_rust",
+        "@crate_index//:googletest",
+        "//ffi_utils:status",
+        "//ffi_utils:status_matchers_rs",
+        "//willow/testing_utils",
     ],
 )
 

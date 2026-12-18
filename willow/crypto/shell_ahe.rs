@@ -273,6 +273,14 @@ impl ShellAhe {
         prng: &mut <Self as AheBase>::Rng,
         compute_metadata: bool,
     ) -> Result<(Vec<RnsPolynomial>, Option<PartialDecryptionMetadata>), status::StatusError> {
+        // Reject non-NTT polynomials so C++ partial decryption cannot silently convert
+        // coefficient-form inputs. Empty inputs are allowed when `compute_metadata == false`
+        // to preserve `ShellAhe` empty-plaintext (`num_values = 0`) round-tripping.
+        if ct_a.0.iter().any(|poly| !poly.is_ntt()) {
+            return Err(status::invalid_argument(
+                "Partial decryption ciphertext polynomials must be in NTT form",
+            ));
+        }
         let mut pd = vec![];
         let mut errors = vec![];
         let mut wraparounds = vec![];
@@ -316,6 +324,7 @@ impl ShellAhe {
         (<Self as AheBase>::PartialDecryption, PartialDecryptionMetadata),
         status::StatusError,
     > {
+        self.validate_pd_ciphertext(ct_a, None)?;
         let (pd, metadata) =
             self.partial_decrypt_impl(ct_a, &sk_share.0, prng, /*compute_metadata=*/ true)?;
         let metadata = metadata.ok_or_else(|| status::internal("Failed to compute metadata."))?;
@@ -344,6 +353,40 @@ impl ShellAhe {
             return Err(status::internal("Flood bound is too large."));
         }
         Ok(bound as u128)
+    }
+
+    fn validate_rns_poly_vec(
+        &self,
+        polys: &[RnsPolynomial],
+        expected_plaintext_len: Option<usize>,
+        label: &str,
+    ) -> status::Status {
+        if polys.is_empty() {
+            return Err(status::invalid_argument(&format!(
+                "{label} must contain at least one polynomial"
+            )));
+        }
+        if let Some(plaintext_len) = expected_plaintext_len {
+            if plaintext_len == 0 {
+                return Err(status::invalid_argument(&format!(
+                    "{label} expected plaintext length must be positive"
+                )));
+            }
+            let expected_num_polys = plaintext_len.div_ceil(self.num_coeffs);
+            if polys.len() != expected_num_polys {
+                return Err(status::invalid_argument(&format!(
+                    "{label} must contain {} polynomials, got {}",
+                    expected_num_polys,
+                    polys.len()
+                )));
+            }
+        }
+        if polys.iter().any(|poly| !poly.is_ntt()) {
+            return Err(status::invalid_argument(&format!(
+                "{label} polynomials must be in NTT form"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -595,6 +638,30 @@ impl AheBase for ShellAhe {
         Ok(ct.component_b.clone())
     }
 
+    fn validate_pd_ciphertext(
+        &self,
+        ct: &Self::PartialDecCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> status::Status {
+        self.validate_rns_poly_vec(&ct.0, expected_plaintext_len, "Partial decryption ciphertext")
+    }
+
+    fn validate_recover_ciphertext(
+        &self,
+        ct: &Self::RecoverCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> status::Status {
+        self.validate_rns_poly_vec(&ct.0, expected_plaintext_len, "Recover ciphertext")
+    }
+
+    fn validate_partial_decryption(
+        &self,
+        pd: &Self::PartialDecryption,
+        expected_plaintext_len: Option<usize>,
+    ) -> status::Status {
+        self.validate_rns_poly_vec(&pd.0, expected_plaintext_len, "Partial decryption")
+    }
+
     fn add_partial_decryptions_in_place(
         &self,
         left: &Self::PartialDecryption,
@@ -652,19 +719,27 @@ impl Recover for ShellAhe {
         check_vec_len(&pd.0, &ct_b.0)?;
 
         // Allow the buffer to be shorter, in case the last polynomial is padded.
-        let buffer_len;
-        if let Some(l) = plaintext_len {
-            let min_buffer_len = (pd.0.len() - 1) * self.num_coeffs;
-            if l < min_buffer_len {
-                return Err(status::invalid_argument(&format!(
-                    "received plaintext_len = {}, but the ciphertexts contain at least {} values",
-                    l, min_buffer_len
-                )));
-            }
-            buffer_len = l;
+        let buffer_len = if let Some(l) = plaintext_len {
+            self.validate_rns_poly_vec(&pd.0, Some(l), "Partial decryption")?;
+            self.validate_rns_poly_vec(&ct_b.0, Some(l), "Recover ciphertext")?;
+            l
         } else {
-            buffer_len = pd.0.len() * self.num_coeffs;
-        }
+            // Preserve empty-plaintext (`num_values = 0`) recovery when `plaintext_len` is `None`,
+            // while still enforcing canonical NTT form on all polynomials.
+            if pd.0.iter().any(|poly| !poly.is_ntt()) {
+                return Err(status::invalid_argument(
+                    "Partial decryption polynomials must be in NTT form",
+                ));
+            }
+            if ct_b.0.iter().any(|poly| !poly.is_ntt()) {
+                return Err(status::invalid_argument(
+                    "Recover ciphertext polynomials must be in NTT form",
+                ));
+            }
+            pd.0.len().checked_mul(self.num_coeffs).ok_or_else(|| {
+                status::invalid_argument("ciphertext length overflowed buffer size")
+            })?
+        };
 
         let mut unsigned_values = vec![0; buffer_len];
         for i in 0..pd.0.len() {
@@ -956,10 +1031,10 @@ mod test {
 
         // Partial decryption.
         let mut partial_decryptions_1 = Vec::new();
-        for sk_share in secret_key_shares {
+        for sk_share in &secret_key_shares {
             partial_decryptions_1.push(ahe.partial_decrypt(
                 &ct_1.component_a,
-                &sk_share,
+                sk_share,
                 &mut prng,
             )?);
         }
@@ -969,9 +1044,82 @@ mod test {
             ahe.add_partial_decryptions_in_place(&pd, &mut partial_decryption_1)?;
         }
 
+        // Partial decryption of 2-polynomial ciphertext for boundary checks.
+        let mut partial_decryptions_2 = Vec::new();
+        for sk_share in &secret_key_shares {
+            partial_decryptions_2.push(ahe.partial_decrypt(
+                &ct_2.component_a,
+                sk_share,
+                &mut prng,
+            )?);
+        }
+        verify_false!(partial_decryptions_2.is_empty())?;
+        let mut partial_decryption_2 = partial_decryptions_2.pop().unwrap();
+        for pd in partial_decryptions_2 {
+            ahe.add_partial_decryptions_in_place(&pd, &mut partial_decryption_2)?;
+        }
+
         // Recovery, check that we can't combine different lengths.
         let res = ahe.recover(&partial_decryption_1, &ct_2.component_b, None);
         verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        // Recovery with explicit plaintext_len on empty partial decryption returns InvalidArgument.
+        let empty_pd = PartialDecryption(vec![]);
+        let empty_ct_b = RecoverCiphertext(vec![]);
+        let res = ahe.recover(&empty_pd, &empty_ct_b, Some(0));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let res = ahe.recover(&empty_pd, &empty_ct_b, Some(10));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        // Recovery with boundary plaintext_len matching fewer polynomials returns InvalidArgument.
+        let res = ahe.recover(&partial_decryption_1, &ct_1.component_b, Some(0));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let res = ahe.recover(&partial_decryption_2, &ct_2.component_b, Some(ahe.num_coeffs()));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        // Recovery with plaintext_len exceeding ciphertext capacity returns InvalidArgument.
+        let res = ahe.recover(&partial_decryption_1, &ct_1.component_b, Some(ahe.num_coeffs() + 1));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        // Recovery rejects non-NTT partial decryptions and recover ciphertexts (both None and Some).
+        let mut non_ntt_pd_proto = partial_decryption_1.to_proto(&ahe)?;
+        non_ntt_pd_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_pd =
+            <ShellAhe as AheBase>::PartialDecryption::from_proto(non_ntt_pd_proto, &ahe)?;
+        let res = ahe.recover(&non_ntt_pd, &ct_1.component_b, None);
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let res = ahe.recover(&non_ntt_pd, &ct_1.component_b, Some(NUM_VALUES_1));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        let mut non_ntt_ct_b_proto = ct_1.component_b.to_proto(&ahe)?;
+        non_ntt_ct_b_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct_b =
+            <ShellAhe as AheBase>::RecoverCiphertext::from_proto(non_ntt_ct_b_proto, &ahe)?;
+        let res = ahe.recover(&partial_decryption_1, &non_ntt_ct_b, None);
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let res = ahe.recover(&partial_decryption_1, &non_ntt_ct_b, Some(NUM_VALUES_1));
+        verify_that!(res, status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+
+        // Partial decryption rejects non-NTT inputs; verification-metadata variant also rejects empty.
+        let mut non_ntt_ct_a_proto = ct_1.component_a.to_proto(&ahe)?;
+        non_ntt_ct_a_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct_a =
+            <ShellAhe as AheBase>::PartialDecCiphertext::from_proto(non_ntt_ct_a_proto, &ahe)?;
+        let res = ahe.partial_decrypt(&non_ntt_ct_a, &secret_key_shares[0], &mut prng);
+        verify_that!(res.map(|_| ()), status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let res = ahe.partial_decrypt_with_verification_metadata(
+            &non_ntt_ct_a,
+            &secret_key_shares[0],
+            &mut prng,
+        );
+        verify_that!(res.map(|_| ()), status_is(StatusErrorCode::INVALID_ARGUMENT))?;
+        let empty_ct_a = PartialDecCiphertext(vec![]);
+        let res = ahe.partial_decrypt_with_verification_metadata(
+            &empty_ct_a,
+            &secret_key_shares[0],
+            &mut prng,
+        );
+        verify_that!(res.map(|_| ()), status_is(StatusErrorCode::INVALID_ARGUMENT))?;
 
         Ok(())
     }

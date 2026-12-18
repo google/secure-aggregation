@@ -49,20 +49,37 @@ pub struct ShellKahe {
     /// Number of coefficients in a KAHE polynomial.
     num_coeffs: usize,
 
+    /// Expected number of polynomials in a KAHE ciphertext for `config`.
+    expected_ciphertext_num_polynomials: usize,
+
     /// The KAHE public parameters implemented in C++, including the public polynomials and
     /// the parameters to instantiate the KAHE scheme.
     public_kahe_parameters: KahePublicParametersWrapper,
 }
 
 impl ShellKahe {
-    /// Validates KAHE parameters in ShellKaheConfig.
-    fn validate_kahe_config(config: &ShellKaheConfig) -> Result<(), status::StatusError> {
+    /// Validates KAHE parameters in `ShellKaheConfig` and returns
+    /// `(num_coeffs, expected_ciphertext_num_polynomials)`.
+    fn validate_kahe_config(
+        config: &ShellKaheConfig,
+    ) -> Result<(usize, usize), status::StatusError> {
         if config.log_t > BIG_INT_BITS {
             return Err(status::invalid_argument(&format!(
                 "log_t must be <= {} for plaintexts to fit in the C++ big integer type, got {}",
                 BIG_INT_BITS, config.log_t
             )));
         }
+        let log_n_u32 = u32::try_from(config.log_n).map_err(|_| {
+            status::invalid_argument(&format!("log_n is out of range: {}", config.log_n))
+        })?;
+        let num_coeffs = 1usize.checked_shl(log_n_u32).ok_or_else(|| {
+            status::invalid_argument(&format!(
+                "log_n must be < {}, got {}",
+                usize::BITS,
+                config.log_n
+            ))
+        })?;
+        let mut total_packed_coeffs: usize = 0;
         for (id, packed_vector_config) in config.packed_vector_configs.iter() {
             let base = packed_vector_config.base;
             let dimension = packed_vector_config.dimension;
@@ -82,6 +99,18 @@ impl ShellKahe {
                     id, num_packed_coeffs
                 )));
             }
+            let packed_coeffs = usize::try_from(num_packed_coeffs).map_err(|_| {
+                status::invalid_argument(&format!(
+                    "For packing id {}, num_packed_coeffs overflows usize: {}",
+                    id, num_packed_coeffs
+                ))
+            })?;
+            total_packed_coeffs =
+                total_packed_coeffs.checked_add(packed_coeffs).ok_or_else(|| {
+                    status::invalid_argument(
+                        "total num_packed_coeffs across packed vectors overflowed",
+                    )
+                })?;
             let log_base = (base as f64).log2().ceil() as u64;
             if log_base * dimension > config.log_t as u64 {
                 return Err(status::invalid_argument(&format!(
@@ -93,7 +122,14 @@ impl ShellKahe {
                 )));
             }
         }
-        Ok(())
+        let expected_ciphertext_num_polynomials = total_packed_coeffs.div_ceil(num_coeffs);
+        if expected_ciphertext_num_polynomials > config.num_public_polynomials {
+            return Err(status::invalid_argument(&format!(
+                "num_public_polynomials ({}) is smaller than expected ciphertext polynomial count ({})",
+                config.num_public_polynomials, expected_ciphertext_num_polynomials
+            )));
+        }
+        Ok((num_coeffs, expected_ciphertext_num_polynomials))
     }
 
     /// Utility function to convert an owned map to a map of slices.
@@ -101,6 +137,16 @@ impl ShellKahe {
         pt: &'a HashMap<String, Vec<u64>>,
     ) -> HashMap<&'a str, &'a [u64]> {
         pt.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect()
+    }
+
+    /// Returns the number of coefficients per KAHE polynomial (`2^log_n`).
+    pub fn num_coeffs(&self) -> usize {
+        self.num_coeffs
+    }
+
+    /// Returns the expected number of polynomials in a KAHE ciphertext for this configuration.
+    pub fn expected_ciphertext_num_polynomials(&self) -> usize {
+        self.expected_ciphertext_num_polynomials
     }
 }
 
@@ -182,8 +228,8 @@ impl KaheBase for ShellKahe {
         shell_kahe_config: Self::Config,
         context_bytes: &[u8],
     ) -> Result<Self, status::StatusError> {
-        Self::validate_kahe_config(&shell_kahe_config)?;
-        let num_coeffs = 1 << shell_kahe_config.log_n;
+        let (num_coeffs, expected_ciphertext_num_polynomials) =
+            Self::validate_kahe_config(&shell_kahe_config)?;
         let public_seed = single_thread_hkdf::compute_hkdf(
             context_bytes,
             b"",
@@ -197,7 +243,12 @@ impl KaheBase for ShellKahe {
             shell_kahe_config.num_public_polynomials,
             &public_seed,
         )?;
-        Ok(Self { config: shell_kahe_config, num_coeffs, public_kahe_parameters })
+        Ok(Self {
+            config: shell_kahe_config,
+            num_coeffs,
+            expected_ciphertext_num_polynomials,
+            public_kahe_parameters,
+        })
     }
 
     fn add_keys_in_place(
@@ -252,6 +303,32 @@ impl KaheBase for ShellKahe {
         let moduli = kahe::get_moduli(&self.public_kahe_parameters);
         add_in_place_vec(&moduli, &left.0, &mut right.0)?;
         Ok(())
+    }
+
+    fn validate_ciphertext(&self, ct: &Self::Ciphertext) -> Result<(), status::StatusError> {
+        let expected_num_polys = self.expected_ciphertext_num_polynomials();
+        if expected_num_polys == 0 {
+            return Err(status::failed_precondition(
+                "KAHE configuration must specify at least one packed vector",
+            ));
+        }
+        if ct.0.len() != expected_num_polys {
+            return Err(status::invalid_argument(&format!(
+                "KAHE ciphertext must contain {} polynomials, got {}",
+                expected_num_polys,
+                ct.0.len()
+            )));
+        }
+        if ct.0.iter().any(|poly| !poly.is_ntt()) {
+            return Err(status::invalid_argument(
+                "KAHE ciphertext polynomials must be in NTT form",
+            ));
+        }
+        Ok(())
+    }
+
+    fn secret_key_plaintext_len(&self) -> Option<usize> {
+        Some(self.num_coeffs)
     }
 }
 
@@ -314,6 +391,7 @@ impl KaheDecrypt for ShellKahe {
         ct: &Self::Ciphertext,
         sk: &Self::SecretKey,
     ) -> Result<Self::Plaintext, status::StatusError> {
+        self.validate_ciphertext(ct)?;
         kahe::decrypt(
             &ct.0,
             &sk.0,
@@ -650,5 +728,69 @@ mod test {
 
         // Check that the two buffers are the same.
         verify_eq!(sk_buffer[..], sk2_buffer[..])
+    }
+
+    #[gtest]
+    fn test_validate_ciphertext_rejects_empty_mismatched_and_non_ntt() -> googletest::Result<()> {
+        let plaintext_modulus_bits = 39;
+        let packed_vector_configs = BTreeMap::from([(
+            String::from(DEFAULT_ID),
+            PackedVectorConfig { base: 10, dimension: 2, num_packed_coeffs: 5, length: 10 },
+        )]);
+        let kahe_config = make_kahe_config_for(plaintext_modulus_bits, packed_vector_configs)?;
+        let kahe = ShellKahe::new(kahe_config, CONTEXT_BYTES)?;
+
+        let pt = HashMap::from([(String::from(DEFAULT_ID), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9])]);
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let sk = kahe.key_gen(&mut prng)?;
+        let ct = kahe.encrypt(&ShellKahe::plaintext_as_slice(&pt), &sk, &mut prng)?;
+
+        // Valid ciphertext passes validation.
+        kahe.validate_ciphertext(&ct)?;
+
+        // Empty ciphertext fails validation and decryption.
+        let mut empty_proto = ct.to_proto(&kahe)?;
+        empty_proto.poly_mut().clear();
+        let empty_ct = Ciphertext::from_proto(empty_proto, &kahe)?;
+        let err = kahe.validate_ciphertext(&empty_ct).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)?;
+        let err = kahe.decrypt(&empty_ct, &sk).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)?;
+
+        // Mismatched polynomial count fails validation and decryption.
+        let mut extra_proto = ct.to_proto(&kahe)?;
+        let first_poly = extra_proto.poly().get(0).unwrap().to_owned();
+        extra_proto.poly_mut().push(first_poly);
+        let extra_ct = Ciphertext::from_proto(extra_proto, &kahe)?;
+        let err = kahe.validate_ciphertext(&extra_ct).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)?;
+        let err = kahe.decrypt(&extra_ct, &sk).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)?;
+
+        // Non-NTT polynomial fails validation and decryption.
+        let mut non_ntt_proto = ct.to_proto(&kahe)?;
+        non_ntt_proto.poly_mut().get_mut(0).unwrap().set_is_ntt(false);
+        let non_ntt_ct = Ciphertext::from_proto(non_ntt_proto, &kahe)?;
+        let err = kahe.validate_ciphertext(&non_ntt_ct).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)?;
+        let err = kahe.decrypt(&non_ntt_ct, &sk).unwrap_err();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)
+    }
+
+    #[gtest]
+    fn test_new_rejects_overflowing_packed_coeffs() -> googletest::Result<()> {
+        let mut kahe_config = make_kahe_config_for(39, BTreeMap::new())?;
+        kahe_config.num_public_polynomials = 1;
+        kahe_config.packed_vector_configs.insert(
+            String::from("v1"),
+            PackedVectorConfig { base: 10, dimension: 2, num_packed_coeffs: u64::MAX, length: 10 },
+        );
+        kahe_config.packed_vector_configs.insert(
+            String::from("v2"),
+            PackedVectorConfig { base: 10, dimension: 2, num_packed_coeffs: u64::MAX, length: 10 },
+        );
+        let err = ShellKahe::new(kahe_config, CONTEXT_BYTES).err().unwrap();
+        verify_eq!(err.code(), status::StatusErrorCode::INVALID_ARGUMENT)
     }
 }

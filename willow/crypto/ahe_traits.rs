@@ -81,6 +81,30 @@ pub trait AheBase: Sized {
         ct: &Self::Ciphertext,
     ) -> Result<Self::RecoverCiphertext, StatusError>;
 
+    /// Validates that `ct` is non-empty, in canonical representation, and matches
+    /// `expected_plaintext_len` when provided.
+    fn validate_pd_ciphertext(
+        &self,
+        ct: &Self::PartialDecCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError>;
+
+    /// Validates that `ct` is non-empty, in canonical representation, and matches
+    /// `expected_plaintext_len` when provided.
+    fn validate_recover_ciphertext(
+        &self,
+        ct: &Self::RecoverCiphertext,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError>;
+
+    /// Validates that `pd` is non-empty, in canonical representation, and matches
+    /// `expected_plaintext_len` when provided.
+    fn validate_partial_decryption(
+        &self,
+        pd: &Self::PartialDecryption,
+        expected_plaintext_len: Option<usize>,
+    ) -> Result<(), StatusError>;
+
     /// Metadata associated with an encryption.
     type EncryptionMetadata;
 

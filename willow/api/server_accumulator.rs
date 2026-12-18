@@ -140,9 +140,10 @@ impl ServerAccumulator {
         let context_bytes = &aggregation_config.key_id;
         let kahe = Rc::new(ShellKahe::new(kahe_config, &context_bytes)?);
         let vahe = Rc::new(ShellVahe::new(vahe_config, &context_bytes)?);
+        let expected_plaintext_len = kahe.secret_key_plaintext_len();
         let accumulator =
             DefaultCiphertextAccumulator { kahe: Rc::clone(&kahe), vahe: Rc::clone(&vahe) };
-        let verifier = DefaultVerifier { vahe };
+        let verifier = DefaultVerifier { vahe, expected_plaintext_len };
         Ok(Self {
             accumulator,
             accumulator_state: Default::default(),
@@ -245,14 +246,19 @@ impl ServerAccumulator {
         Ok(())
     }
 
-    // Processes a list of client messages. If an invalid message is encountered, an error is logged
-    // and processing continues. However, if a message is out of range, processing stops and an
-    // error is returned immediately.
+    // Processes a list of client messages. Invalid or out-of-range messages are logged and skipped
+    // so processing of the remaining messages in the range continues.
     pub fn process_client_messages(
         &mut self,
         mut client_messages: Vec<ClientMessage<ShellKahe, ShellVahe>>,
         nonce_range: Range<Vec<u8>>,
     ) -> Result<(), StatusError> {
+        if nonce_range.start >= nonce_range.end {
+            return Err(status::invalid_argument(&format!(
+                "Invalid nonce range: {:?} >= {:?}",
+                nonce_range.start, nonce_range.end,
+            )));
+        }
         // Sort by the prefix-stripped nonce suffix so contributions are processed
         // in the same order used for `nonce_range` checks and
         // `VerifierState` nonce-bound tracking.
@@ -277,11 +283,12 @@ impl ServerAccumulator {
             if nonce_suffix < nonce_range.start.as_slice()
                 || nonce_suffix >= nonce_range.end.as_slice()
             {
-                // Return immediately in case a message is out of range.
-                return Err(status::invalid_argument(&format!(
-                    "Invalid nonce: {:?} outside of range [{:?}, {:?})",
+                // Skip out-of-range messages instead of aborting the batch.
+                eprintln!(
+                    "Skipping client message with nonce {:?} outside of range [{:?}, {:?})",
                     message.nonce, nonce_range.start, nonce_range.end,
-                )));
+                );
+                continue;
             }
             let old_accumulator_state = new_accumulator_state.clone();
             let old_verifier_state = new_verifier_state.clone();
@@ -485,6 +492,8 @@ impl FromProto for ServerAccumulator {
             let range = nonce_range_from_proto(nonce_range_proto)?;
             result.ranges_processed.insert(range);
             let verifier_state = VerifierState::from_proto(verifier_state_proto, &result.verifier)?;
+            verifier_state
+                .validate_with(&result.verifier.vahe, result.verifier.expected_plaintext_len)?;
             result.verifier_states.insert(nonce_range_proto.start().to_vec(), verifier_state);
             // Check that range insertion indeed added another range that didn't overlap.
             if result.ranges_processed.len() != result.verifier_states.len() {
@@ -668,4 +677,28 @@ unsafe fn create_final_result_decryptor_from_serialized(
     FinalResultDecryptor::new_from_serialized(serialized_proto)
         .map(|result| unsafe { *out = Box::into_raw(Box::new(result)) })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::{gtest, verify_that};
+    use status::StatusErrorCode;
+    use status_matchers_rs::status_is;
+    use testing_utils::generate_aggregation_config;
+
+    #[gtest]
+    fn process_client_messages_rejects_empty_and_inverted_nonce_range() -> googletest::Result<()> {
+        let config = generate_aggregation_config("test_vector".to_string(), 16, 10, 1, 2);
+        let mut accumulator = ServerAccumulator::new(config)?;
+
+        verify_that!(
+            accumulator.process_client_messages(vec![], b"nonce1".to_vec()..b"nonce1".to_vec()),
+            status_is(StatusErrorCode::INVALID_ARGUMENT)
+        )?;
+        verify_that!(
+            accumulator.process_client_messages(vec![], b"nonce2".to_vec()..b"nonce1".to_vec()),
+            status_is(StatusErrorCode::INVALID_ARGUMENT)
+        )
+    }
 }
