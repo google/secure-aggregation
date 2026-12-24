@@ -30,6 +30,7 @@
 #include "shell_encryption/prng/single_thread_hkdf_prng.h"
 #include "shell_wrapper/shell_types.h"
 #include "shell_wrapper/single_thread_hkdf.rs.h"
+#include "tink/secret_data.h"
 #include "tink/subtle/common_enums.h"
 #include "tink/subtle/hkdf.h"
 
@@ -74,12 +75,13 @@ FfiStatus ComputeHkdfWrapper(rust::Slice<const uint8_t> input,
                              rust::Slice<const uint8_t> info, uint64_t out_len,
                              std::unique_ptr<std::string>& out) {
   auto statusor = crypto::tink::subtle::Hkdf::ComputeHkdf(
-      crypto::tink::subtle::SHA256, ToAbslStringView(input),
-      ToAbslStringView(salt), ToAbslStringView(info), out_len);
+      crypto::tink::subtle::SHA256,
+      crypto::tink::SecretData(ToAbslStringView(input)), ToAbslStringView(salt),
+      ToAbslStringView(info), out_len);
   if (!statusor.ok()) {
     return MakeFfiStatus(std::move(statusor).status());
   }
-  out = std::make_unique<std::string>(*std::move(statusor));
+  out = std::make_unique<std::string>(statusor->AsStringView());
   return MakeFfiStatus();
 }
 
