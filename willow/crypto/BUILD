@@ -128,6 +128,7 @@ rust_test(
         ":ahe_traits",
         ":prng_traits",
         ":shell_ahe",
+        ":shell_parameters",
         ":single_thread_hkdf",
         "@crate_index//:googletest",
         "//ffi_utils:status",
@@ -167,6 +168,7 @@ rust_test(
     deps = [
         ":ahe_traits",
         ":prng_traits",
+        ":shell_parameters",
         ":shell_vahe",
         ":vahe_traits",
         ":zk_rlwe_relation",

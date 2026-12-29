@@ -43,6 +43,7 @@
 #include "shell_encryption/rns/rns_polynomial.h"
 #include "shell_encryption/sampler/discrete_gaussian.h"
 #include "shell_wrapper/ahe.rs.h"
+#include "shell_wrapper/ahe_aliases.h"
 #include "shell_wrapper/shell_types.h"
 
 // Friend classes to call the private constructor of `PublicKey` and
@@ -129,9 +130,7 @@ FfiStatus CreateAhePublicParameters(uint64_t log_n, uint64_t t,
   if (!error_params.ok()) {
     return MakeFfiStatus(error_params.status());
   }
-  auto dg_sampler_flood =
-      rlwe::DiscreteGaussianSampler<secure_aggregation::Integer>::Create(
-          s_base_flood);
+  auto dg_sampler_flood = Uint128DiscreteGaussianSampler::Create(s_base_flood);
   if (!dg_sampler_flood.ok()) {
     return MakeFfiStatus(dg_sampler_flood.status());
   }

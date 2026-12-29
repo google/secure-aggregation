@@ -768,7 +768,7 @@ mod test {
         AheBase, AheEncrypt, AheKeygen, ExportCiphertext, ExportEncryptionMetadata,
         ExportPublicParameters, PartialDec, Recover,
     };
-    use googletest::{expect_eq, gtest, matchers::eq, verify_false, verify_that};
+    use googletest::{expect_eq, gtest, matchers::eq, verify_false, verify_that, verify_true};
     use prng_traits::SecurePrng;
     use proto_serialization_traits::{FromProto, ToProto};
     use shell_testing_parameters::make_ahe_config;
@@ -1049,5 +1049,33 @@ mod test {
         expect_eq!(ct_export.0, ahe.export_ciphertext(&ciphertext.component_b)?);
         expect_eq!(ct_export.1, ahe.export_ciphertext(&ciphertext.component_a)?);
         Ok(())
+    }
+
+    #[gtest]
+    fn test_wide_s_flood_partial_decrypt_and_recover() -> googletest::Result<()> {
+        let config = shell_parameters::create_shell_ahe_config(1)?;
+        let q: u128 = config.qs.iter().map(|&qi| qi as u128).product();
+        let ahe = ShellAhe::new(config, CONTEXT_BYTES)?;
+
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = ahe.key_gen(&mut prng)?;
+        let pk = ahe.aggregate_public_key_shares(&[pk_share])?;
+        let pt = vec![1, 2, 3, 4];
+        let (ct, _) = ahe.encrypt(&pt, &pk, &mut prng)?;
+        let ct_a = ahe.get_partial_dec_ciphertext(&ct)?;
+        let ct_b = ahe.get_recover_ciphertext(&ct)?;
+
+        let (pd, pd_metadata) =
+            ahe.partial_decrypt_with_verification_metadata(&ct_a, &sk_share, &mut prng)?;
+        let flood_coeffs = ahe.export_rns_polynomial(&pd_metadata.errors[0])?;
+        // A 64-bit sampler cannot emit |c| > 2^63; full distribution is checked in ahe_test.cc.
+        let has_wide_coeff = flood_coeffs.iter().any(|&c| {
+            let abs_c = if c > q / 2 { q - c } else { c };
+            abs_c > (1u128 << 63)
+        });
+        verify_true!(has_wide_coeff)?;
+        let decrypted = ahe.recover(&pd, &ct_b, Some(pt.len()))?;
+        verify_that!(decrypted, eq(&pt))
     }
 }

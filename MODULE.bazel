@@ -22,10 +22,10 @@ bazel_dep(name = "tink_cc", version = "3.0.0")
 bazel_dep(name = "shell-encryption", version = "0.0.0")
 archive_override(
     module_name = "shell-encryption",
-    integrity = "sha256-+WCtjRb+YxyDANaEiIsB3vHCkwpBVIOfVsZ8FRuoBCY=",
-    strip_prefix = "shell-encryption-1272f713c6ac04616b9a16ed962e02c9cd408a73",
+    integrity = "sha256-1ucN11QrSuJTadINeLbwmFIdQc434EWt9lYyQLLWIGg=",
+    strip_prefix = "shell-encryption-7dc3173a702835b9b75a0e1f40de29c0b9ad7565",
     urls = [
-        "https://github.com/google/shell-encryption/archive/1272f713c6ac04616b9a16ed962e02c9cd408a73.zip",
+        "https://github.com/google/shell-encryption/archive/7dc3173a702835b9b75a0e1f40de29c0b9ad7565.zip",
     ],
 )
 

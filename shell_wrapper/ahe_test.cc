@@ -14,6 +14,7 @@
 
 #include "shell_wrapper/ahe.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -22,12 +23,16 @@
 #include <utility>
 #include <vector>
 
+#include "absl/numeric/int128.h"
 #include "absl/strings/string_view.h"
+#include "ffi_utils/cxx_utils.h"
 #include "ffi_utils/status.h"
 #include "ffi_utils/status_matchers.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "include/cxx.h"
 #include "shell_encryption/rns/testing/testing_utils.h"
+#include "shell_encryption/sampler/discrete_gaussian.h"
 #include "shell_wrapper/ahe.rs.h"
 #include "shell_wrapper/shell_aliases.h"
 #include "shell_wrapper/shell_types.h"
@@ -236,6 +241,67 @@ TEST(AheTest, ExternCRecoveryTest) {
     Integer expected = (coeffs0[i] + coeffs1[i]) % kT;
     EXPECT_EQ(decrypted_coeff, expected);
   }
+}
+
+TEST(AheTest, PartialDecryptWithWideSFloodDoesNotWrap64Bits) {
+  constexpr double kWideSFlood = 1e20;
+
+  // Use fixed seeds so the statistical checks below are deterministic.
+  const std::string public_seed(SingleThreadHkdfSeedLength(), 'p');
+  const std::string private_seed(SingleThreadHkdfSeedLength(), 's');
+  AhePublicParameters public_params;
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(CreateAhePublicParameters(
+      kLogN, kT, kQsLarge, std::size(kQsLarge), kPublicKeyVariance, kSBase,
+      kWideSFlood, ToRustSlice(public_seed), &public_params)));
+
+  SingleThreadHkdfWrapper prng;
+  SECAGG_ASSERT_OK(
+      UnwrapFfiStatus(CreateSingleThreadHkdf(ToRustSlice(private_seed), prng)));
+
+  RnsPolynomialWrapper sk_share;
+  SECAGG_ASSERT_OK(
+      UnwrapFfiStatus(GenerateSecretKeyShare(public_params, &prng, &sk_share)));
+  RnsPolynomialWrapper ct_a;
+  SECAGG_ASSERT_OK(
+      UnwrapFfiStatus(CreateZeroRnsPolynomialWrapper(public_params, &ct_a)));
+
+  RnsPolynomialWrapper partial_decryption;
+  RnsPolynomialWrapper error_flood = CreateEmptyRnsPolynomialWrapper();
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(
+      PartialDecrypt(ct_a, sk_share, public_params, &prng, &partial_decryption,
+                     &error_flood, /*wraparound=*/nullptr)));
+
+  constexpr int kNumCoeffs = 1 << kLogN;
+  std::vector<uint64_t> buffer(2 * kNumCoeffs, 0);
+  SECAGG_ASSERT_OK(UnwrapFfiStatus(WriteRnsPolynomialToBuffer128(
+      *public_params.rns_context, error_flood,
+      rust::Slice<uint64_t>(buffer.data(), buffer.size()))));
+
+  const absl::uint128 q = static_cast<absl::uint128>(kQsLarge[0]) *
+                          static_cast<absl::uint128>(kQsLarge[1]);
+  const absl::uint128 q_half = q >> 1;
+  const absl::uint128 u64_signed_max = (absl::uint128{1} << 63) - 1;
+  const absl::uint128 tail_bound = static_cast<absl::uint128>(std::ceil(
+      rlwe::DiscreteGaussianSampler<absl::uint128>::kTailBoundMultiplier *
+      kWideSFlood));
+
+  int count_above_63_bits = 0;
+  double sum_sq = 0.0;
+  for (int i = 0; i < kNumCoeffs; ++i) {
+    absl::uint128 c = absl::MakeUint128(buffer[2 * i + 1], buffer[2 * i]);
+    absl::uint128 abs_c = (c > q_half) ? (q - c) : c;
+    EXPECT_LT(abs_c, tail_bound);
+    if (abs_c > u64_signed_max) {
+      ++count_above_63_bits;
+    }
+    double abs_f = static_cast<double>(abs_c);
+    sum_sq += abs_f * abs_f;
+  }
+  // For N(0, (1e20)^2), Pr[|X| > 2^63 - 1] is about 92.65% and RMS ~= s_flood.
+  EXPECT_GT(count_above_63_bits, kNumCoeffs * 8 / 10);
+  double rms = std::sqrt(sum_sq / kNumCoeffs);
+  EXPECT_GT(rms, 0.90 * kWideSFlood);
+  EXPECT_LT(rms, 1.10 * kWideSFlood);
 }
 
 }  // namespace

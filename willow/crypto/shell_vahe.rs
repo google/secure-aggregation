@@ -700,4 +700,20 @@ mod test {
         assert!(status.is_err());
         Ok(())
     }
+
+    #[gtest]
+    fn test_verifiable_partial_dec_with_wide_flooding() -> googletest::Result<()> {
+        let config = shell_parameters::create_shell_ahe_config(1)?;
+        let vahe = ShellVahe::new(config, CONTEXT_STRING)?;
+        let seed = SingleThreadHkdfPrng::generate_seed()?;
+        let mut prng = SingleThreadHkdfPrng::create(&seed)?;
+        let (sk_share, pk_share, _) = vahe.verifiable_key_gen(&mut prng)?;
+        let pk = vahe.aggregate_public_key_shares(&[pk_share])?;
+        let plaintext = vec![47i64; 8];
+        let (ciphertext, _) = vahe.verifiable_encrypt(&plaintext, &pk, NONCE, &mut prng)?;
+        let (pd, proof) =
+            vahe.verifiable_partial_dec(&ciphertext.component_a, &sk_share, &mut prng)?;
+        vahe.verify_partial_dec(&proof, &ciphertext.component_a, &pd)?;
+        Ok(())
+    }
 }
